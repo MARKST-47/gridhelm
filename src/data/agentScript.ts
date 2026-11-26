@@ -1,0 +1,1090 @@
+export const CLUSTER_AGENT_PY = `#!/usr/bin/env python3
+"""
+GridHelm Cluster Agent — Single-file, zero-dependency Python 3 agent.
+Runs in user space over a single reused SSH stdio tunnel (< 30 MB RAM).
+"""
+
+import json
+import getpass
+import hashlib
+from contextlib import contextmanager
+import os
+import re
+import shutil
+import stat
+import subprocess
+import sys
+import tempfile
+import time
+from pathlib import Path
+
+WORKSPACE_ROOT = Path(os.environ.get("GRIDHELM_WORKSPACE", ".")).resolve()
+unrecorded_job_ids = set()
+SNAPSHOT_MAX_FILES = 10000
+SNAPSHOT_MAX_BYTES = 512 * 1024 * 1024
+INLINE_FILE_MAX_BYTES = 2 * 1024 * 1024
+RETAINED_SNAPSHOT_MAX_FILES = 100000
+RETAINED_SNAPSHOT_MAX_BYTES = 4 * 1024 * 1024 * 1024
+RUN_RETENTION_SECONDS = 30 * 24 * 60 * 60
+last_retention_check = 0
+
+if os.name == "posix":
+    import fcntl
+
+
+def run_cmd(args, cwd=None, timeout=15, trim=True):
+    try:
+        proc = subprocess.run(
+            args,
+            cwd=str(cwd or WORKSPACE_ROOT),
+            capture_output=True,
+            encoding="utf-8",
+            errors="surrogateescape",
+            timeout=timeout,
+        )
+    except FileNotFoundError:
+        return 127, "", f"{args[0]} is unavailable"
+    return proc.returncode, proc.stdout.strip() if trim else proc.stdout, proc.stderr.strip()
+
+
+def resolve_safe_path(rel_path: str, internal=False) -> Path:
+    relative = Path(rel_path)
+    if relative.is_absolute() or ".." in relative.parts:
+        raise ValueError("Invalid workspace path")
+    target = WORKSPACE_ROOT
+    for part in relative.parts:
+        if not internal and part in {".git", ".hub"}:
+            raise ValueError("Workspace metadata is private")
+        target = target / part
+        if target.is_symlink():
+            raise ValueError("Workspace symbolic links are not supported")
+    return target
+
+
+def get_rss_mb() -> float:
+    try:
+        with open("/proc/self/status", "r", encoding="utf-8") as fh:
+            for line in fh:
+                if line.startswith("VmRSS:"):
+                    return round(int(line.split()[1]) / 1024.0, 1)
+    except OSError:
+        pass
+    return 14.0
+
+
+def list_folder(rel_path="."):
+    target = resolve_safe_path(rel_path)
+    entries = []
+    skip = {".git", "__pycache__", "checkpoints", ".venv", ".hub", "node_modules"}
+    for entry in sorted(os.scandir(target), key=lambda e: (not e.is_dir(), e.name)):
+        if entry.name in skip or entry.is_symlink():
+            continue
+        stat = entry.stat(follow_symlinks=False)
+        entries.append({
+            "name": entry.name,
+            "path": os.path.relpath(entry.path, WORKSPACE_ROOT).replace("\\\\", "/"),
+            "isDir": entry.is_dir(),
+            "mtimeMs": int(stat.st_mtime * 1000),
+            "sizeBytes": stat.st_size,
+        })
+    return entries
+
+
+def read_file(rel_path: str):
+    target = resolve_safe_path(rel_path)
+    stat = target.stat()
+    if not target.is_file() or stat.st_size > INLINE_FILE_MAX_BYTES:
+        raise ValueError("Only regular files up to 2 MB can be opened in the editor")
+    content = target.read_text(encoding="utf-8", errors="replace")
+    rc, head_content, _ = run_cmd(["git", "show", f"HEAD:{rel_path}"])
+    rc_ours, ours, _ = run_cmd(["git", "show", f":2:{rel_path}"])
+    rc_theirs, theirs, _ = run_cmd(["git", "show", f":3:{rel_path}"])
+    has_conflict = rc_ours == 0 and rc_theirs == 0
+    return {
+        "path": rel_path,
+        "content": ours if has_conflict else content,
+        "headContent": head_content if rc == 0 else content,
+        "hasConflict": has_conflict,
+        "incomingContent": theirs if has_conflict else None,
+        "mtimeMs": int(stat.st_mtime * 1000),
+        "sizeBytes": stat.st_size,
+    }
+
+
+def write_file(rel_path: str, content: str, expected_mtime_ms=None, create_only=False):
+    target = resolve_safe_path(rel_path)
+    if expected_mtime_ms is not None:
+        if not target.is_file():
+            return {
+                "conflict": True,
+                "error": "File was removed or replaced since you opened it.",
+                "serverContent": "",
+            }
+        current_mtime_ms = int(target.stat().st_mtime * 1000)
+        if current_mtime_ms != int(expected_mtime_ms):
+            conflict = {
+                "conflict": True,
+                "error": "File changed on server since you opened it.",
+                "serverMtimeMs": current_mtime_ms,
+            }
+            with target.open("rb") as updated:
+                data = updated.read(INLINE_FILE_MAX_BYTES + 1)
+            if len(data) > INLINE_FILE_MAX_BYTES:
+                conflict["error"] = "File changed and now exceeds 2 MB. Save your draft elsewhere and inspect the server version over SSH."
+            else:
+                conflict["serverContent"] = data.decode("utf-8", errors="replace")
+            return conflict
+    target.parent.mkdir(parents=True, exist_ok=True)
+    with target.open("x" if create_only else "w", encoding="utf-8") as output:
+        output.write(content)
+    stat = target.stat()
+    return {"ok": True, "mtimeMs": int(stat.st_mtime * 1000), "sizeBytes": stat.st_size}
+
+
+def git_overview():
+    _, branch, _ = run_cmd(["git", "rev-parse", "--abbrev-ref", "HEAD"])
+    _, branches_raw, _ = run_cmd(["git", "branch", "--format=%(refname:short)"])
+    _, status_raw, _ = run_cmd(
+        ["git", "status", "--porcelain=v1", "-z", "--no-renames", "--untracked-files=all"], trim=False,
+    )
+    _, log_raw, _ = run_cmd(["git", "log", "-n", "12", "--pretty=format:%H|%h|%an|%s|%cr"])
+    dirty_paths = []
+    conflict_paths = []
+    for line in status_raw.split(chr(0)):
+        if not line:
+            continue
+        code = line[:2]
+        p = line[3:]
+        if "U" in code or code in {"AA", "DD"}:
+            conflict_paths.append(p)
+        else:
+            dirty_paths.append(p)
+    commits = []
+    for line in log_raw.splitlines():
+        parts = line.split("|", 4)
+        if len(parts) == 5:
+            commits.append({
+                "hash": parts[0], "shortHash": parts[1],
+                "author": parts[2], "message": parts[3],
+                "timestamp": parts[4], "branch": branch or "main",
+            })
+    return {
+        "currentBranch": branch or "main",
+        "branches": [b for b in branches_raw.splitlines() if b] or [branch or "main"],
+        "dirtyPaths": dirty_paths,
+        "conflictPaths": conflict_paths,
+        "commits": commits,
+    }
+
+
+def is_protected_git_path(path):
+    for name in path.lower().split("/"):
+        if name in {".git", ".hub", ".ssh", ".aws", ".mlflow", ".venv", ".env"}:
+            return True
+        if name.startswith(".env.") and name != ".env.example":
+            return True
+        if name.endswith((".pem", ".key", ".p12", ".pfx")):
+            return True
+    return False
+
+
+def commit_reviewed_paths(message, paths):
+    if not isinstance(paths, list) or not paths or any(not isinstance(p, str) or not p for p in paths):
+        return {"ok": False, "output": "Select the files to include before committing."}
+    if any(is_protected_git_path(p) for p in paths):
+        return {"ok": False, "output": "Private workspace files cannot be committed through GridHelm."}
+    for path in paths:
+        target = resolve_safe_path(path)
+        if target.is_dir() or target.relative_to(WORKSPACE_ROOT).as_posix() != path:
+            return {"ok": False, "output": "Select individual files to commit."}
+
+    pathspec = ["git", "--literal-pathspecs"]
+    staged_args = ["git", "diff", "--cached", "--no-renames", "--name-only", "-z", "--"]
+    rc, staged, err = run_cmd(staged_args, trim=False)
+    if rc:
+        return {"ok": False, "output": err}
+    if set(filter(None, staged.split(chr(0)))) - set(paths):
+        return {"ok": False, "output": "Other files are already staged. Review them before committing."}
+
+    rc, known, err = run_cmd(
+        pathspec + ["ls-files", "--cached", "--others", "--exclude-standard", "-z", "--"] + paths, trim=False,
+    )
+    if rc or set(filter(None, known.split(chr(0)))) != set(paths):
+        return {"ok": False, "output": err or "One or more reviewed paths are no longer available."}
+    rc, out, err = run_cmd(pathspec + ["add", "-A", "--"] + paths)
+    if rc:
+        return {"ok": False, "output": err or out}
+
+    rc, staged, err = run_cmd(staged_args, trim=False)
+    staged_paths = set(filter(None, staged.split(chr(0))))
+    if rc or staged_paths - set(paths):
+        return {"ok": False, "output": err or "Staged files changed. Review the Git index and retry."}
+    if not staged_paths:
+        return {"ok": False, "output": "The selected files have no changes to commit."}
+    rc, out, err = run_cmd(pathspec + ["commit", "--only", "-m", message, "--"] + paths)
+    return {"ok": rc == 0, "output": out or err}
+
+
+def snapshot_path(snap_id: str):
+    if not re.fullmatch(r"snap-[a-f0-9]{16}", snap_id):
+        raise ValueError("Invalid snapshot ID")
+    return resolve_safe_path(f".hub/snapshots/{snap_id}", internal=True)
+
+
+def preflight_hub(*directories):
+    workspace = WORKSPACE_ROOT.stat()
+    hub = WORKSPACE_ROOT / ".hub"
+    hub_info = hub.lstat() if hub.exists() else None
+    shared_group = None
+    if os.name == "posix":
+        if workspace.st_mode & 0o030 == 0o030:
+            shared_group = workspace.st_gid
+        elif hub_info and stat.S_ISDIR(hub_info.st_mode) and hub_info.st_mode & 0o030 == 0o030:
+            shared_group = hub_info.st_gid
+    for relative in (".hub", *(f".hub/{directory}" for directory in directories)):
+        try:
+            path = resolve_safe_path(relative, internal=True)
+            if shared_group is None:
+                path.mkdir(mode=0o700, exist_ok=True)
+            else:
+                # Keep the project group accessible even when the SSH user has a private umask.
+                previous_umask = os.umask(0o007)
+                try:
+                    path.mkdir(mode=0o2770)
+                except FileExistsError:
+                    pass
+                else:
+                    info = path.lstat()
+                    if info.st_gid != shared_group:
+                        os.chown(path, -1, shared_group)
+                        os.chmod(path, stat.S_IMODE(info.st_mode) | stat.S_ISGID)
+                finally:
+                    os.umask(previous_umask)
+                info = path.lstat()
+                if info.st_gid != shared_group or info.st_mode & 0o070 != 0o070:
+                    raise PermissionError(f"project group {shared_group} needs read, write, and traverse permission")
+            with os.scandir(path) as entries:
+                next(entries, None)
+            fd, probe = tempfile.mkstemp(prefix=".gridhelm-write-check-", dir=path)
+            try:
+                with os.fdopen(fd, "wb") as output:
+                    output.write(b"1")
+                    output.flush()
+                    os.fsync(output.fileno())
+            finally:
+                Path(probe).unlink(missing_ok=True)
+        except (OSError, ValueError) as error:
+            raise ValueError(
+                f"GridHelm cannot write {relative}: {error}. "
+                "Check workspace permissions and ask the project owner to configure inherited shared .hub permissions."
+            ) from error
+
+
+def excluded_snapshot_name(name):
+    name = name.lower()
+    return (
+        name in {".git", ".hub", ".ssh", ".aws", "data", "checkpoints", "__pycache__", ".venv", "node_modules", ".mlflow", ".env"}
+        or name.startswith(".env.") or name.endswith((".pem", ".key", ".p12", ".pfx"))
+    )
+
+
+def standalone_snapshot_paths(source, include_excluded=False):
+    def raise_walk_error(error):
+        raise error
+
+    for directory, directories, files in os.walk(source, onerror=raise_walk_error):
+        parent = Path(directory)
+        directories[:] = [
+            name for name in directories
+            if (include_excluded or not excluded_snapshot_name(name)) and not (parent / name).is_symlink()
+        ]
+        for filename in files:
+            yield (parent / filename).relative_to(source)
+
+
+def snapshot_plan(source, git_source=False):
+    paths = standalone_snapshot_paths(source)
+    if git_source:
+        rc, root, err = run_cmd(["git", "rev-parse", "--show-toplevel"], cwd=source, trim=False)
+        git_root = Path(root.rstrip(chr(13) + chr(10))).resolve() if rc == 0 else None
+        if git_root is not None and (git_root == source or git_root in source.parents):
+            rc, output, err = run_cmd(["git", "ls-files", "--cached", "--others", "--exclude-standard", "-z", "--", "."], cwd=source, trim=False)
+            if rc:
+                raise ValueError("Cannot enumerate Git snapshot files: " + err)
+            paths = (Path(name) for name in dict.fromkeys(output.split(chr(0))) if name)
+        elif rc and any(os.path.lexists(parent / ".git") for parent in (source, *source.parents)):
+            raise ValueError("Cannot inspect the Git workspace: " + err)
+
+    files = []
+    total_bytes = 0
+    for relative in paths:
+        if relative.is_absolute() or ".." in relative.parts or any(excluded_snapshot_name(part) for part in relative.parts):
+            continue
+        path = source
+        for part in relative.parts:
+            path = path / part
+            if path.is_symlink():
+                break
+        else:
+            try:
+                info = path.lstat()
+            except FileNotFoundError:
+                # A tracked file deleted from the working tree is absent from the snapshot.
+                continue
+            if not stat.S_ISREG(info.st_mode):
+                continue
+            total_bytes += info.st_size
+            if len(files) >= SNAPSHOT_MAX_FILES or total_bytes > SNAPSHOT_MAX_BYTES:
+                raise ValueError("Snapshot exceeds 10,000 files or 512 MiB. Remove or Git-ignore large generated files.")
+            files.append((relative, info.st_size))
+    return files
+
+
+def copy_snapshot_contents(source, target, files):
+    for relative, size in files:
+        original = source / relative
+        destination = target / relative
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        fd = os.open(original, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0))
+        with os.fdopen(fd, "rb") as input_file:
+            info = os.fstat(input_file.fileno())
+            if not stat.S_ISREG(info.st_mode) or info.st_size != size:
+                raise ValueError("Snapshot source changed during copying. Retry with a stable workspace.")
+            with destination.open("xb") as output:
+                remaining = size
+                while True:
+                    chunk = input_file.read(min(1024 * 1024, remaining + 1))
+                    if len(chunk) > remaining or (not chunk and remaining):
+                        raise ValueError("Snapshot source changed during copying. Retry with a stable workspace.")
+                    if not chunk:
+                        break
+                    output.write(chunk)
+                    remaining -= len(chunk)
+            os.chmod(destination, stat.S_IMODE(info.st_mode) & 0o777)
+
+
+def check_retained_snapshot_budget(directory, planned):
+    count = len(planned)
+    total_bytes = sum(size for _, size in planned)
+    def check_budget():
+        if count > RETAINED_SNAPSHOT_MAX_FILES or total_bytes > RETAINED_SNAPSHOT_MAX_BYTES:
+            raise ValueError("The retained snapshot budget is 100,000 files or 4 GiB per owner. Export unused snapshots before removing them.")
+
+    check_budget()
+    for snapshot in directory.glob("snap-*"):
+        if not re.fullmatch(r"snap-[a-f0-9]{16}", snapshot.name):
+            continue
+        try:
+            info = snapshot.lstat()
+            if not stat.S_ISDIR(info.st_mode) or (os.name == "posix" and info.st_uid != os.getuid()):
+                continue
+            for relative in standalone_snapshot_paths(snapshot, include_excluded=True):
+                info = (snapshot / relative).lstat()
+                if stat.S_ISREG(info.st_mode):
+                    count += 1
+                    total_bytes += info.st_size
+                    check_budget()
+        except FileNotFoundError:
+            continue
+
+
+def create_snapshot(snap_id: str, entrypoint: str):
+    source_script = resolve_safe_path(entrypoint)
+    if not source_script.is_file():
+        raise ValueError("Selected script does not exist")
+    dest = snapshot_path(snap_id)
+    preflight_hub("snapshots", "runs", "jobs", "job-summaries", "job-status")
+    files = snapshot_plan(WORKSPACE_ROOT, git_source=True)
+    if not any(relative == Path(entrypoint) for relative, _ in files):
+        raise ValueError("Selected script was excluded from the snapshot")
+    rc, commit_hash, _ = run_cmd(["git", "rev-parse", "--short", "HEAD"])
+    rc_b, branch, _ = run_cmd(["git", "rev-parse", "--abbrev-ref", "HEAD"])
+    _, changes, _ = run_cmd(["git", "status", "--porcelain"])
+    with locked_run_state("snapshots.lock"):
+        check_retained_snapshot_budget(dest.parent, files)
+        dest.mkdir(mode=0o700)
+        try:
+            copy_snapshot_contents(WORKSPACE_ROOT, dest, files)
+        except Exception:
+            shutil.rmtree(dest)
+            raise
+    return {
+        "id": snap_id,
+        "commitHash": commit_hash if rc == 0 else "working",
+        "branch": branch if rc_b == 0 else "main",
+        "hasUncommittedPatch": bool(changes),
+        "diffPreview": "Contains working tree changes." if changes else "Clean snapshot matching commit HEAD.",
+        "snapshotPath": str(dest),
+    }
+
+
+def workdir_record_key(workdir):
+    # Slurm can reuse numeric IDs. The private working directory identifies the attempt.
+    path = Path(workdir)
+    if path.parent != WORKSPACE_ROOT / ".hub/runs" or not re.fullmatch(r"snap-[0-9a-f]{16}-[a-z0-9_]+", path.name):
+        return ""
+    return hashlib.sha256(os.fsencode(path)).hexdigest()
+
+
+def query_squeue():
+    fmt = "%i|%j|%u|%T|%M|%l|%D|%R|%P|%S|%Z"
+    users = {m.get("name", "") for m in read_hub_state()["team"] if isinstance(m, dict)} | {getpass.getuser()}
+    users = sorted(user for user in users if isinstance(user, str) and re.fullmatch(r"[a-zA-Z0-9_][a-zA-Z0-9_.-]*", user))
+    if not users:
+        return {"available": False, "jobs": []}
+    rc, out, err = run_cmd(["squeue", "-h", "--user", ",".join(users), "-o", fmt])
+    if rc != 0:
+        return {"available": False, "error": err, "jobs": []}
+    jobs = []
+    for line in out.splitlines():
+        parts = line.split("|", 10)
+        if len(parts) >= 10:
+            jobs.append({
+                "id": parts[0], "name": parts[1], "user": parts[2],
+                "state": parts[3], "runtime": parts[4], "timeLimit": parts[5],
+                "nodes": parts[6], "node": parts[7], "partition": parts[8],
+                "estimatedStart": parts[9], "recordKey": workdir_record_key(parts[10]) if len(parts) == 11 else "",
+            })
+    return {"available": True, "jobs": jobs}
+
+
+def write_job_json(path, record, mode):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, temporary = tempfile.mkstemp(prefix=".record-", dir=path.parent)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as output:
+            json.dump(record, output)
+            output.flush()
+            os.fsync(output.fileno())
+        os.chmod(temporary, mode)
+        os.replace(temporary, path)
+    finally:
+        Path(temporary).unlink(missing_ok=True)
+
+
+def read_job_json(path, private=False):
+    fd = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0))
+    with os.fdopen(fd, "r", encoding="utf-8") as source:
+        info = os.fstat(source.fileno())
+        if not stat.S_ISREG(info.st_mode) or info.st_size > 256 * 1024:
+            raise ValueError("Invalid job record file")
+        if private and os.name == "posix":
+            if info.st_uid != os.getuid() or info.st_mode & 0o022:
+                raise ValueError("Job record is not owned and writable exclusively by this SSH user")
+            if info.st_mode & 0o077:
+                os.fchmod(source.fileno(), 0o600)
+        record = json.load(source)
+    record_id, _, key = path.stem.partition("-")
+    if (not isinstance(record, dict) or record.get("id") != record_id
+            or (key and job_record_key(record) != key)):
+        raise ValueError("Invalid job record contents")
+    return record
+
+
+def job_record_key(record):
+    key = record.get("recordKey")
+    if isinstance(key, str) and re.fullmatch(r"[0-9a-f]{64}", key):
+        return key
+    log_path = record.get("logPath")
+    if isinstance(log_path, str):
+        return workdir_record_key(WORKSPACE_ROOT / Path(log_path).parent)
+    return ""
+
+
+def archive_job_record(path, category):
+    if not path.exists():
+        return
+    read_job_json(path, private=True)
+    archive = resolve_safe_path(f".hub/job-archive/{category}", internal=True)
+    archive.mkdir(parents=True, exist_ok=True)
+    fd, destination = tempfile.mkstemp(prefix=path.stem + "-", suffix=".json", dir=archive)
+    os.close(fd)
+    try:
+        os.replace(path, destination)
+    except OSError:
+        Path(destination).unlink(missing_ok=True)
+        raise
+
+
+def job_summary(record):
+    fields = {
+        "name": f"Job #{record['id']}", "user": "", "partition": "—", "submittedAt": "—",
+        "timeLimit": "—", "runtime": "00:00:00", "state": "UNKNOWN",
+    }
+    return {
+        "id": record["id"],
+        "recordKey": job_record_key(record),
+        **{key: record[key] if isinstance(record.get(key), str) else fallback for key, fallback in fields.items()},
+    }
+
+
+def publish_job_summary(record, stem=None):
+    stem = stem or record["id"]
+    summary_path = resolve_safe_path(f".hub/job-summaries/{stem}.json", internal=True)
+    write_job_json(summary_path, job_summary(record), 0o644)
+
+
+def submit_sbatch(slurm_script: str, snap_id: str, record=None):
+    snapshot = snapshot_path(snap_id)
+    if not snapshot.is_dir():
+        raise ValueError("Job snapshot is missing")
+    info = snapshot.stat()
+    if os.name == "posix" and (info.st_uid != os.getuid() or info.st_mode & 0o077):
+        raise ValueError("Create a new private snapshot before submitting this job")
+    preflight_hub("runs", "jobs", "job-summaries", "job-status")
+    files = snapshot_plan(snapshot)
+    runs = resolve_safe_path(".hub/runs", internal=True)
+    runs.mkdir(parents=True, exist_ok=True)
+    run_directory = Path(tempfile.mkdtemp(prefix=f"{snap_id}-", dir=runs))
+    try:
+        copy_snapshot_contents(snapshot, run_directory, files)
+        logs = str(run_directory).replace("%", "%%") + "/slurm-%j.out"
+        proc = subprocess.run(
+            ["sbatch", "--parsable", "--export=ALL", f"--chdir={run_directory}", f"--output={logs}"],
+            input=slurm_script,
+            cwd=str(WORKSPACE_ROOT),
+            env={
+                **os.environ,
+                "GRIDHELM_SNAPSHOT": snap_id,
+                "GRIDHELM_RUN_DIRECTORY": str(run_directory),
+                "GRIDHELM_WORKSPACE": str(WORKSPACE_ROOT),
+            },
+            capture_output=True,
+            text=True,
+            timeout=15,
+        )
+    except subprocess.TimeoutExpired:
+        return {"error": "Slurm submission timed out. Check the queue before retrying."}
+    except (OSError, ValueError):
+        shutil.rmtree(run_directory)
+        raise
+    if proc.returncode != 0:
+        shutil.rmtree(run_directory)
+        return {"error": proc.stderr.strip() or "sbatch failed"}
+    job_id = proc.stdout.strip().split(";")[0]
+    if not re.fullmatch(r"[0-9]{1,20}", job_id):
+        return {"error": "Slurm returned an unexpected job ID. Check the queue before retrying."}
+    record_key = workdir_record_key(run_directory)
+    record_stem = job_id
+    try:
+        job = {
+            **(record or {}),
+            "id": job_id,
+            "snapshotId": snap_id,
+            "slurmScript": slurm_script,
+            "executionVersion": 2,
+            "recordKey": record_key,
+            "logPath": (run_directory / f"slurm-{job_id}.out").relative_to(WORKSPACE_ROOT).as_posix(),
+        }
+        job.pop("state", None)
+        job.pop("runtime", None)
+        try:
+            record_path = resolve_safe_path(f".hub/jobs/{job_id}.json", internal=True)
+            summary_path = resolve_safe_path(f".hub/job-summaries/{job_id}.json", internal=True)
+            archive_job_record(record_path, "private")
+            archive_job_record(summary_path, "summary")
+        except (OSError, ValueError):
+            record_stem = f"{job_id}-{record_key}"
+            record_path = resolve_safe_path(f".hub/jobs/{record_stem}.json", internal=True)
+        write_job_json(record_path, job, 0o600)
+    except (OSError, ValueError):
+        unrecorded_job_ids.add(job_id)
+        return {"jobId": job_id, "recordKey": record_key, "warning": "Slurm accepted the job, but GridHelm could not record its metadata."}
+    unrecorded_job_ids.discard(job_id)
+    try:
+        publish_job_summary(job, record_stem)
+    except (OSError, ValueError):
+        return {"jobId": job_id, "recordKey": record_key, "warning": "Slurm accepted the job, but GridHelm could not publish its team summary."}
+    return {"jobId": job_id, "recordKey": record_key}
+
+
+def private_job_record(job_id, expected_key):
+    if not re.fullmatch(r"[0-9]{1,20}", job_id):
+        raise ValueError("Invalid Slurm job ID")
+    if job_id in unrecorded_job_ids:
+        raise ValueError("GridHelm could not verify this job attempt")
+    record_path = resolve_safe_path(f".hub/jobs/{job_id}.json", internal=True)
+    if expected_key is not None:
+        if not isinstance(expected_key, str) or not re.fullmatch(r"[0-9a-f]{64}", expected_key):
+            raise ValueError("Invalid Slurm job attempt")
+        keyed_path = resolve_safe_path(f".hub/jobs/{job_id}-{expected_key}.json", internal=True)
+        if keyed_path.exists():
+            record_path = keyed_path
+    elif any(record_path.parent.glob(f"{job_id}-*.json")):
+        raise ValueError("This Slurm job ID refers to multiple attempts. Refresh the queue and try again.")
+    record = read_job_json(record_path, private=True)
+    if expected_key is not None and (not expected_key or job_record_key(record) != expected_key):
+        raise ValueError("This Slurm job ID refers to a different attempt. Refresh the queue and try again.")
+    return record
+
+
+def resubmit_job(job_id, expected_key=None):
+    record = private_job_record(job_id, expected_key)
+    if record.get("executionVersion") != 2:
+        raise ValueError("Submit a new job to create an isolated snapshot for this older job")
+    record["submittedAt"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+    return submit_sbatch(record["slurmScript"], record["snapshotId"], record)
+
+
+def run_state_directory(create=False):
+    owner = str(os.getuid()) if os.name == "posix" else hashlib.sha256(getpass.getuser().encode()).hexdigest()[:16]
+    path = resolve_safe_path(f".hub/run-state/{owner}", internal=True)
+    if create:
+        preflight_hub("run-state")
+        path.mkdir(mode=0o700, exist_ok=True)
+    try:
+        info = path.lstat()
+    except FileNotFoundError:
+        return None
+    if not stat.S_ISDIR(info.st_mode) or (os.name == "posix" and (info.st_uid != os.getuid() or info.st_mode & 0o077)):
+        raise ValueError("GridHelm run state must be stored in a directory accessible only to its owner")
+    return path
+
+
+def optional_run_json(path):
+    try:
+        return read_job_json(path, private=True)
+    except FileNotFoundError:
+        return {}
+
+
+def terminal_evidence_path(directory, key):
+    return resolve_safe_path((directory / "terminal" / f"{key}.json").relative_to(WORKSPACE_ROOT).as_posix(), internal=True)
+
+
+def run_notes(directory, key):
+    notes = optional_run_json(directory / f"{key}.json").get("notes", []) if directory else []
+    return notes if isinstance(notes, list) else []
+
+
+@contextmanager
+def locked_run_state(lock_name="state.lock"):
+    directory = run_state_directory(create=True)
+    fd = os.open(directory / lock_name, os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0), 0o600)
+    with os.fdopen(fd, "rb+") as lock:
+        if os.name == "posix":
+            fcntl.flock(lock.fileno(), fcntl.LOCK_EX)
+        yield directory
+
+
+def write_run_state(job_id, expected_key, note=None, selected=None, change_best=False):
+    if not isinstance(expected_key, str) or not re.fullmatch(r"[0-9a-f]{64}", expected_key):
+        raise ValueError("A verified Slurm job attempt is required")
+    private_job_record(job_id, expected_key)
+    if not change_best:
+        limits = {"id": 128, "author": 128, "text": 4000, "timestamp": 128}
+        if not isinstance(note, dict) or any(not isinstance(note.get(field), str) or not note[field].strip()
+                                              or len(note[field]) > limit for field, limit in limits.items()):
+            raise ValueError("Provide a valid note with at most 4,000 characters")
+        note = {field: note[field] for field in limits}
+    elif selected is not None and not isinstance(selected, bool):
+        raise ValueError("The best-run selection must be a boolean")
+
+    with locked_run_state() as directory:
+        notes = run_notes(directory, expected_key)
+        best_path = directory / "best.json"
+        best = optional_run_json(best_path).get("recordKey")
+        if change_best:
+            selected = best != expected_key if selected is None else selected
+            if selected:
+                write_job_json(best_path, {"id": "best", "recordKey": expected_key}, 0o600)
+                best = expected_key
+            elif best == expected_key:
+                best_path.unlink(missing_ok=True)
+                best = None
+        elif not any(existing.get("id") == note["id"] for existing in notes if isinstance(existing, dict)):
+            notes = [note, *notes]
+            stored = {"id": expected_key, "notes": notes}
+            if len(notes) > 100 or len(json.dumps(stored).encode("utf-8")) > 256 * 1024:
+                raise ValueError("This run has reached its note storage limit")
+            write_job_json(directory / f"{expected_key}.json", stored, 0o600)
+        return {"notes": notes, "isBest": best == expected_key}
+
+
+def is_terminal_job_state(value):
+    if not isinstance(value, str):
+        return False
+    state = value.split(" ", 1)[0].rstrip("+")
+    return state in {
+        "COMPLETED", "CANCELLED", "FAILED", "TIMEOUT", "NODE_FAIL", "OUT_OF_MEMORY",
+        "BOOT_FAIL", "DEADLINE", "PREEMPTED",
+    }
+
+
+def prune_finished_runs(active_ids, live_keys, now=None):
+    global last_retention_check
+    now = int(time.time()) if now is None else now
+    if now - last_retention_check < 3600:
+        return
+    last_retention_check = now
+    owner_state = run_state_directory()
+    if owner_state is None:
+        return
+    active_keys = set(value for value in live_keys.values() if isinstance(value, str))
+    runs = resolve_safe_path(".hub/runs", internal=True)
+    cutoff = now - RUN_RETENTION_SECONDS
+    removed = 0
+    for directory in runs.glob("snap-*"):
+        key = workdir_record_key(directory)
+        if not key or key in active_keys:
+            continue
+        try:
+            info = directory.lstat()
+            if not stat.S_ISDIR(info.st_mode) or info.st_mtime > cutoff:
+                continue
+            if os.name == "posix" and (info.st_uid != os.getuid() or info.st_mode & 0o077):
+                continue
+            status = read_job_json(terminal_evidence_path(owner_state, key), private=True)
+            observed = status.get("observedAt")
+            job_id = status.get("jobId")
+            if (not isinstance(observed, int) or observed > cutoff or not isinstance(job_id, str)
+                    or not re.fullmatch(r"[0-9]{1,20}", job_id) or job_id in active_ids
+                    or not is_terminal_job_state(status.get("state")) or status["state"].startswith("PREEMPTED")):
+                continue
+            shutil.rmtree(directory)
+            removed += 1
+            if removed >= 20:
+                break
+        except (OSError, ValueError):
+            pass
+
+
+def job_history(active_ids, live_keys=None):
+    jobs_dir = resolve_safe_path(".hub/jobs", internal=True)
+    summary_dir = resolve_safe_path(".hub/job-summaries", internal=True)
+    job_files = {}
+    for directory in (jobs_dir, summary_dir):
+        for file in directory.glob("*.json"):
+            if not re.fullmatch(r"[0-9]{1,20}(?:-[0-9a-f]{64})?", file.stem):
+                continue
+            try:
+                info = file.lstat()
+                if not stat.S_ISREG(info.st_mode):
+                    continue
+            except OSError:
+                continue
+            job_id = file.stem.partition("-")[0]
+            entries = job_files.setdefault(job_id, {})
+            entries.setdefault(file.stem, info.st_mtime_ns)
+    job_ids = set(job_files)
+    records = {}
+    own_records = set()
+    active_ids = {job_id for job_id in active_ids if isinstance(job_id, str)}
+    confirmed_live = isinstance(live_keys, dict)
+    live_keys = live_keys if confirmed_live else {}
+    recent = sorted(job_ids, key=int, reverse=True)[:50]
+    selected_ids = set(recent) | (job_ids & active_ids)
+    for job_id in sorted(selected_ids, key=int, reverse=True):
+        if job_id in unrecorded_job_ids:
+            continue
+        files = job_files[job_id]
+        if job_id in active_ids:
+            key = live_keys.get(job_id)
+            if not isinstance(key, str) or not re.fullmatch(r"[0-9a-f]{64}", key):
+                continue
+            keyed_stem = f"{job_id}-{key}"
+            stem = keyed_stem if keyed_stem in files else job_id
+        else:
+            stem = max(files, key=lambda name: (files[name], name))
+        filename = f"{stem}.json"
+        try:
+            record_path = resolve_safe_path(f".hub/jobs/{filename}", internal=True)
+            records[job_id] = read_job_json(record_path, private=True)
+            own_records.add(job_id)
+            if records[job_id].get("executionVersion") != 2:
+                try:
+                    snapshot = snapshot_path(records[job_id]["snapshotId"])
+                    mode = snapshot.stat()
+                    if os.name == "posix" and mode.st_uid == os.getuid() and mode.st_mode & 0o077:
+                        snapshot.chmod(mode.st_mode & 0o700)
+                    summary_path = resolve_safe_path(f".hub/job-summaries/{filename}", internal=True)
+                    if not summary_path.exists():
+                        publish_job_summary(records[job_id], stem)
+                except (KeyError, OSError, TypeError, ValueError):
+                    pass
+        except (OSError, ValueError):
+            try:
+                summary_path = resolve_safe_path(f".hub/job-summaries/{filename}", internal=True)
+                records[job_id] = {**job_summary(read_job_json(summary_path)), "shared": True}
+            except (OSError, ValueError):
+                pass
+
+    for job_id, job in list(records.items()):
+        key = job_record_key(job)
+        if job_id in active_ids and (not key or live_keys.get(job_id) != key):
+            del records[job_id]
+            continue
+        job["recordKey"] = key
+        if key:
+            try:
+                status_path = resolve_safe_path(f".hub/job-status/{key}.json", internal=True)
+                status = read_job_json(status_path)
+                if is_terminal_job_state(status.get("state")):
+                    job["state"], job["runtime"] = status["state"], status.get("runtime", "")
+            except (OSError, ValueError):
+                pass
+
+    missing = [job_id for job_id, job in records.items() if job_id not in active_ids and job["recordKey"] and not is_terminal_job_state(job.get("state"))]
+    if missing:
+        try:
+            rc, out, _ = run_cmd(["sacct", "--duplicates", "-n", "-X", "-P", "-j", ",".join(missing), "-o", "JobIDRaw,State,Elapsed,WorkDir"], timeout=5)
+            if rc == 0:
+                accounting = {}
+                for line in out.splitlines():
+                    fields = line.split("|", 3)
+                    if len(fields) == 4:
+                        key = workdir_record_key(fields[3])
+                        if key:
+                            accounting[(fields[0], key)] = (fields[1], fields[2])
+                for job_id in missing:
+                    job = records[job_id]
+                    key = job["recordKey"]
+                    if (job_id, key) not in accounting:
+                        continue
+                    job["state"], job["runtime"] = accounting[(job_id, key)]
+                    if job_id in own_records and is_terminal_job_state(job["state"]):
+                        try:
+                            status_path = resolve_safe_path(f".hub/job-status/{key}.json", internal=True)
+                            evidence = {
+                                "id": key, "jobId": job_id, "state": job["state"], "runtime": job["runtime"],
+                                "observedAt": int(time.time()),
+                            }
+                            owner_state = run_state_directory(create=True)
+                            write_job_json(terminal_evidence_path(owner_state, key), evidence, 0o600)
+                            write_job_json(status_path, evidence, 0o644)
+                        except (OSError, ValueError):
+                            pass
+        except (OSError, subprocess.TimeoutExpired):
+            pass
+    try:
+        preferences = run_state_directory()
+        best = optional_run_json(preferences / "best.json").get("recordKey") if preferences else None
+        for job_id in own_records & records.keys():
+            key = records[job_id]["recordKey"]
+            if key:
+                records[job_id]["notes"] = run_notes(preferences, key)
+                records[job_id]["isBest"] = key == best
+    except (OSError, ValueError):
+        pass
+    if confirmed_live:
+        try:
+            prune_finished_runs(active_ids, live_keys)
+        except (OSError, ValueError):
+            pass
+    return {"records": list(records.values())}
+
+
+def cancel_job(job_id: str, expected_key=None):
+    if not re.fullmatch(r"[0-9]+(?:_[0-9]+)?", job_id):
+        raise ValueError("Invalid Slurm job ID")
+    if expected_key is not None:
+        rc, workdir, err = run_cmd(["squeue", "-h", "-j", job_id, "-o", "%Z"])
+        if rc or not expected_key or workdir_record_key(workdir) != expected_key:
+            return {"ok": False, "error": err or "This Slurm job ID refers to a different attempt. Refresh the queue and try again."}
+    rc, _, err = run_cmd(["scancel", "--", job_id])
+    return {"ok": rc == 0, "error": err if rc != 0 else None}
+
+
+def query_nvidia_smi():
+    fields = "index,name,utilization.gpu,memory.used,memory.total,temperature.gpu,power.draw,power.limit"
+    rc, out, _ = run_cmd(["nvidia-smi", f"--query-gpu={fields}", "--format=csv,noheader,nounits"])
+    if rc != 0:
+        return {"gpus": []}
+    gpus = []
+    for line in out.splitlines():
+        cols = [c.strip() for c in line.split(",")]
+        if len(cols) >= 8:
+            gpus.append({
+                "index": int(cols[0]),
+                "model": cols[1],
+                "utilizationPct": float(cols[2]),
+                "memoryUsedGb": round(float(cols[3]) / 1024.0, 1),
+                "memoryTotalGb": round(float(cols[4]) / 1024.0, 1),
+                "tempC": int(float(cols[5])),
+                "powerW": int(float(cols[6])),
+                "maxPowerW": int(float(cols[7])),
+            })
+    return {"gpus": gpus}
+
+
+def tail_log(log_path: str, lines: int = 80):
+    target = resolve_safe_path(log_path, internal=True)
+    if not target.is_file():
+        return {"lines": []}
+    with target.open("rb") as log:
+        end = log.seek(0, os.SEEK_END)
+        log.seek(max(0, end - 65536))
+        content = log.read(65536).decode("utf-8", errors="replace").splitlines()
+    return {"lines": content[-min(200, max(1, lines)):]}
+
+
+def read_job_log(log_path, cursor):
+    target = resolve_safe_path(log_path, internal=True)
+    if not target.is_file():
+        return {"lines": [], "appendedLines": [], "cursor": None}
+    limit = 65536
+    newline = bytes([10])
+    with target.open("rb") as log:
+        info = os.fstat(log.fileno())
+        identity = f"{info.st_dev}:{info.st_ino}"
+        end = info.st_size
+        tail_start = max(0, end - limit)
+        log.seek(tail_start)
+        lines = log.read(limit).decode("utf-8", errors="replace").splitlines()[-200:]
+
+        offset = cursor.get("offset") if isinstance(cursor, dict) and cursor.get("file") == identity else None
+        if isinstance(offset, int) and 0 <= offset <= end:
+            discard = cursor.get("discard") is True
+        else:
+            offset = tail_start
+            if offset:
+                log.seek(offset - 1)
+                discard = log.read(1) != newline
+            else:
+                discard = False
+        log.seek(offset)
+        chunk = log.read(min(limit, end - offset))
+
+    consumed = 0
+    appended = []
+    if discard:
+        boundary = chunk.find(newline)
+        consumed = len(chunk) if boundary < 0 else boundary + 1
+        discard = boundary < 0
+        chunk = chunk[consumed:]
+    boundary = chunk.rfind(newline)
+    if boundary >= 0:
+        consumed += boundary + 1
+        appended = chunk[:boundary + 1].decode("utf-8", errors="replace").splitlines()
+    elif len(chunk) == limit:
+        consumed += len(chunk)
+        discard = True
+    return {
+        "lines": lines,
+        "appendedLines": appended,
+        "cursor": {"file": identity, "offset": offset + consumed, "discard": discard},
+    }
+
+
+def update_presence(user: str, panel: str, target: str):
+    preflight_hub()
+    safe_user = "".join(c for c in user if c.isalnum() or c in "_.-")
+    presence_file = resolve_safe_path(f".hub/presence_{safe_user}.json", internal=True)
+    presence_file.write_text(json.dumps({
+        "id": safe_user.lower(),
+        "name": user,
+        "role": "Cluster Researcher",
+        "worktree": str(WORKSPACE_ROOT),
+        "updatedAtMs": int(time.time() * 1000),
+        "currentPanel": panel,
+        "viewingTarget": target,
+    }))
+    return {"ok": True}
+
+
+def read_hub_state():
+    hub = resolve_safe_path(".hub", internal=True)
+    team = []
+    for pf in hub.glob("presence_*.json"):
+        try:
+            if not pf.is_symlink() and pf.is_file() and pf.stat().st_size < 16384:
+                team.append(json.loads(pf.read_text(encoding="utf-8")))
+        except Exception:
+            pass
+    activities = []
+    act_file = ".hub/activity.jsonl"
+    for line in tail_log(act_file, 40)["lines"]:
+        try:
+            activities.append(json.loads(line))
+        except ValueError:
+            pass
+    activities.reverse()
+    return {"team": team, "activities": activities}
+
+
+def handle_request(req):
+    method = req.get("method")
+    params = req.get("params", {})
+    if method == "ping":
+        rc_sq, slurm_ver, _ = run_cmd(["squeue", "--version"])
+        return {
+            "ok": True,
+            "protocolVersion": 3,
+            "pid": os.getpid(),
+            "ramMb": get_rss_mb(),
+            "cwd": str(WORKSPACE_ROOT),
+            "slurmAvailable": rc_sq == 0,
+            "slurmVersion": slurm_ver if rc_sq == 0 else "not installed",
+        }
+    if method == "ls":
+        return {"entries": list_folder(params.get("path", "."))}
+    if method == "read_file":
+        return read_file(params["path"])
+    if method == "write_file":
+        return write_file(params["path"], params["content"], params.get("expectedMtimeMs"), params.get("createOnly", False))
+    if method == "git_overview":
+        return git_overview()
+    if method == "git_commit":
+        return commit_reviewed_paths(params["message"], params.get("paths"))
+    if method == "git_checkout":
+        args = ["git", "checkout"]
+        if params.get("create"):
+            args.append("-b")
+        args.append(params["branch"])
+        rc, out, err = run_cmd(args)
+        return {"ok": rc == 0, "output": out or err}
+    if method == "git_pull":
+        rc, out, err = run_cmd(["git", "pull", "--rebase"])
+        return {"ok": rc == 0, "output": out or err}
+    if method == "git_push":
+        rc, out, err = run_cmd(["git", "push"])
+        return {"ok": rc == 0, "output": out or err}
+    if method == "create_snapshot":
+        return create_snapshot(params["snapId"], params["entrypoint"])
+    if method == "squeue":
+        return query_squeue()
+    if method == "job_history":
+        return job_history(params.get("activeIds", []), params.get("liveKeys"))
+    if method == "sbatch":
+        return submit_sbatch(params["script"], params["snapId"], params.get("record"))
+    if method == "resubmit_job":
+        return resubmit_job(params["jobId"], params.get("recordKey"))
+    if method == "run_note":
+        return write_run_state(params["jobId"], params.get("recordKey"), note=params.get("note"))
+    if method == "run_best":
+        return write_run_state(params["jobId"], params.get("recordKey"), selected=params.get("selected"), change_best=True)
+    if method == "scancel":
+        return cancel_job(params["jobId"], params.get("recordKey"))
+    if method == "tail_log":
+        job_id = params["jobId"]
+        record = private_job_record(job_id, params.get("recordKey"))
+        log_path = record.get("logPath") or f".hub/logs/slurm-{job_id}.out"
+        return read_job_log(log_path, params.get("cursor"))
+    if method == "nvidia_smi":
+        return query_nvidia_smi()
+    if method == "presence":
+        return update_presence(params["user"], params["panel"], params["target"])
+    if method == "hub_state":
+        return read_hub_state()
+    return {"error": f"Unknown method: {method}"}
+
+
+def main():
+    for raw in sys.stdin:
+        raw = raw.strip()
+        if not raw:
+            continue
+        req_id = None
+        try:
+            req = json.loads(raw)
+            req_id = req.get("id")
+            result = handle_request(req)
+            sys.stdout.write(json.dumps({"id": req_id, "result": result}) + "\\n")
+        except Exception as exc:
+            sys.stdout.write(json.dumps({"id": req_id, "error": str(exc)}) + "\\n")
+        sys.stdout.flush()
+
+
+if __name__ == "__main__":
+    main()
+`;
