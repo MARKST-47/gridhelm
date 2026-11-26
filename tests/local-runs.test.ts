@@ -1,0 +1,341 @@
+import assert from 'node:assert/strict';
+import { execFileSync, spawn } from 'node:child_process';
+import { once } from 'node:events';
+import fs from 'node:fs/promises';
+import os from 'node:os';
+import path from 'node:path';
+import test, { type TestContext } from 'node:test';
+import { setTimeout as delay } from 'node:timers/promises';
+import { enforceLocalSnapshotBudget, prepareLocalSnapshot } from '../localSnapshot.ts';
+import type { ClusterState, ExperimentRun, SlurmJob } from '../src/types/cluster.ts';
+
+const origin = 'http://127.0.0.1:3000';
+
+async function startServer(t: TestContext, options: { restrictPath?: boolean; controlledClock?: boolean } = {}) {
+  const parent = await fs.mkdtemp(path.join(os.tmpdir(), 'gridhelm-local-run-test-'));
+  const workspace = path.join(parent, 'workspace');
+  const emptyPath = path.join(parent, 'empty-path');
+  await fs.mkdir(workspace);
+  await fs.mkdir(emptyPath);
+  const env: NodeJS.ProcessEnv = { ...process.env, NODE_ENV: 'production' };
+  if (options.restrictPath) {
+    for (const key of Object.keys(env)) {
+      if (key.toLowerCase() === 'path') delete env[key];
+    }
+    env.PATH = emptyPath;
+  }
+  const args = ['--import', 'tsx'];
+  if (options.controlledClock) {
+    const clock = [
+      'const now = Date.now;',
+      'let offset = 0;',
+      'Date.now = () => now() + offset;',
+      'process.on("message", (milliseconds) => { offset += milliseconds; });',
+      'const interval = setInterval;',
+      'globalThis.setInterval = (callback, ms, ...args) => interval(callback, Math.min(ms, 25), ...args);',
+    ].join('\n');
+    args.push('--import', 'data:text/javascript,' + encodeURIComponent(clock));
+  }
+  const child = spawn(process.execPath, [...args, 'server.ts'], {
+    env, stdio: options.controlledClock ? ['ignore', 'pipe', 'pipe', 'ipc'] : ['ignore', 'pipe', 'pipe'], windowsHide: true,
+  });
+  const closed = once(child, 'close');
+  t.after(async () => {
+    child.kill();
+    await closed;
+    await fs.rm(parent, { recursive: true, force: true });
+  });
+  const { stdout, stderr } = child;
+  assert.ok(stdout && stderr);
+  let output = '';
+  stderr.on('data', (chunk) => { output += chunk; });
+  await new Promise<void>((resolve, reject) => {
+    stdout.on('data', (chunk) => {
+      if (String(chunk).includes('GridHelm workspace server listening')) resolve();
+    });
+    child.once('close', () => reject(new Error(output || 'GridHelm exited before starting')));
+  });
+  return { workspace, advanceClock: (milliseconds: number) => child.send(milliseconds) };
+}
+
+async function request<T>(route: string, token?: string, body?: unknown): Promise<T> {
+  const response = await fetch(origin + route, {
+    method: body === undefined ? 'GET' : 'POST',
+    headers: { ...(token && { Authorization: 'Bearer ' + token }), 'Content-Type': 'application/json' },
+    body: body === undefined ? undefined : JSON.stringify(body),
+  });
+  const result = await response.json();
+  assert.ok(response.ok, JSON.stringify(result));
+  return result;
+}
+
+async function login(workspacePath: string, user = 'test'): Promise<string> {
+  const result = await request<{ token: string }>('/api/auth/login', undefined, {
+    mode: 'local', user, workspacePath,
+  });
+  return result.token;
+}
+
+async function submit(token: string): Promise<SlurmJob> {
+  return (await request<{ job: SlurmJob }>('/api/cluster/jobs/submit', token, {
+    name: 'test', script: 'train.py',
+  })).job;
+}
+
+async function waitForJob(token: string, id: string): Promise<SlurmJob> {
+  for (let attempt = 0; attempt < 50; attempt++) {
+    const job = (await request<ClusterState>('/api/cluster/state', token)).jobs.find((item) => item.id === id);
+    if (job && job.state !== 'RUNNING') return job;
+    await delay(100);
+  }
+  throw new Error('Job did not finish');
+}
+
+test('a local Python startup failure leaves the server and failure record available', { timeout: 15000 }, async (t) => {
+  const { workspace } = await startServer(t, { restrictPath: true });
+  await fs.writeFile(path.join(workspace, 'train.py'), 'print("training")\n');
+  const token = await login(workspace);
+  const job = await submit(token);
+  assert.equal((await waitForJob(token, job.id)).state, 'FAILED');
+  const state = await request<ClusterState>('/api/cluster/state', token);
+  assert.equal(state.runs.find((run) => run.id === job.mlflowRunId)?.status, 'FAILED');
+});
+
+test('local refresh, concurrent logins and retry preserve run identity and the original snapshot', { timeout: 30000 }, async (t) => {
+  const { workspace } = await startServer(t);
+  await fs.writeFile(path.join(workspace, 'value.txt'), 'initial');
+  await fs.writeFile(path.join(workspace, 'train.py'), [
+    'from pathlib import Path',
+    'import time',
+    'p = Path("value.txt")',
+    'assert p.read_text() == "initial"',
+    'p.write_text("changed")',
+    'time.sleep(1)',
+    'print("train_loss=1.0", flush=True)',
+  ].join('\n'));
+  const firstToken = await login(workspace);
+  const first = await submit(firstToken);
+  const secondToken = await login(workspace);
+  await request('/api/cluster/reconnect', firstToken, {});
+  const second = await submit(secondToken);
+  assert.notEqual(second.id, first.id);
+  assert.notEqual(second.mlflowRunId, first.mlflowRunId);
+  await Promise.all([
+    request('/api/cluster/runs/' + first.mlflowRunId + '/note', firstToken, { text: 'first session' }),
+    request('/api/cluster/runs/' + first.mlflowRunId + '/note', secondToken, { text: 'second session' }),
+  ]);
+  assert.equal((await waitForJob(firstToken, first.id)).state, 'COMPLETED');
+  assert.equal((await waitForJob(secondToken, second.id)).state, 'COMPLETED');
+  const retry = (await request<{ job: SlurmJob }>('/api/cluster/jobs/' + first.id + '/resubmit', firstToken, {})).job;
+  assert.equal((await waitForJob(firstToken, retry.id)).state, 'COMPLETED');
+  const observer = await login(workspace);
+  const state = await request<ClusterState>('/api/cluster/state', observer);
+  assert.equal(state.runs.filter((run) => run.status === 'FINISHED').length, 3);
+  const firstRun = state.runs.find((run) => run.id === first.mlflowRunId);
+  assert.deepEqual(new Set(firstRun?.notes.map((note) => note.text)), new Set(['first session', 'second session']));
+  assert.equal(firstRun?.series.length, 1);
+  assert.notEqual(firstRun?.duration, '00:00:00');
+  assert.equal(await fs.readFile(path.join(workspace, '.hub', 'snapshots', first.snapshotId, 'value.txt'), 'utf8'), 'initial');
+});
+
+test('legacy run notes survive local updates and best toggles use the latest workspace record', { timeout: 15000 }, async (t) => {
+  const { workspace } = await startServer(t);
+  const legacy: ExperimentRun = {
+    id: 'run-1', name: 'legacy', jobId: '101', snapshotId: 'old', user: 'test', status: 'FINISHED',
+    startedAt: '00:00:00', duration: '00:00:01', isBest: false, params: {}, series: [], artifacts: [],
+    metrics: { valLoss: 0, trainLoss: 0, perplexity: 0, tokensPerSec: 0 },
+    notes: [{ id: 'note-old', author: 'test', text: 'legacy note', timestamp: '00:00:00' }],
+  };
+  const hub = path.join(workspace, '.hub');
+  await fs.mkdir(hub);
+  await fs.writeFile(path.join(hub, 'runs.json'), JSON.stringify([legacy]));
+  const first = await login(workspace);
+  const second = await login(workspace);
+  await request('/api/cluster/runs/run-1/note', first, { text: 'new note' });
+  await request('/api/cluster/metrics/log', second, { runId: legacy.id, step: 1, trainLoss: 2 });
+  await request('/api/cluster/runs/run-1/best', first, {});
+  await request('/api/cluster/runs/run-1/best', second, {});
+  const observer = await login(workspace);
+  const state = await request<ClusterState>('/api/cluster/state', observer);
+  const run = state.runs.find((item) => item.id === legacy.id);
+  assert.deepEqual(run?.notes.map((note) => note.text), ['new note', 'legacy note']);
+  assert.equal(run?.series[0]?.trainLoss, 2);
+  assert.equal(run?.isBest, false);
+});
+
+test('a recovered stale local run is unknown without changing another user’s active run', { timeout: 15000 }, async (t) => {
+  const { workspace } = await startServer(t);
+  const stale: ExperimentRun = {
+    id: 'run-abandoned', name: 'abandoned', jobId: '101', snapshotId: 'old', user: 'test', status: 'RUNNING',
+    startedAt: '00:00:00', duration: '00:00:00', isBest: false, params: {}, series: [], artifacts: [], notes: [],
+    metrics: { valLoss: 0, trainLoss: 0, perplexity: 0, tokensPerSec: 0 },
+  };
+  const recordDir = path.join(workspace, '.hub', 'runs');
+  await fs.mkdir(recordDir, { recursive: true });
+  const record = path.join(recordDir, stale.id + '.json');
+  await fs.writeFile(record, JSON.stringify(stale));
+  await fs.writeFile(path.join(workspace, 'train.py'), 'import time\ntime.sleep(30)\n');
+  const owner = await login(workspace, 'other');
+  const job = await submit(owner);
+  const viewer = await login(workspace);
+  const state = await request<ClusterState>('/api/cluster/state', viewer);
+  await request('/api/cluster/jobs/' + job.id + '/cancel', owner, {});
+  const abandoned = state.runs.find((run) => run.id === stale.id);
+  assert.equal(abandoned?.status, 'UNKNOWN');
+  assert.match(abandoned?.statusDetail ?? '', /No active local process/);
+  assert.equal(JSON.parse(await fs.readFile(record, 'utf8')).status, 'RUNNING');
+  assert.equal(state.runs.find((run) => run.id === job.mlflowRunId)?.status, 'RUNNING');
+});
+
+test('Git snapshots include tracked and unignored files and omit ignored or private inputs', { timeout: 15000 }, async (t) => {
+  const { workspace } = await startServer(t);
+  execFileSync('git', ['init'], { cwd: workspace });
+  await fs.writeFile(path.join(workspace, '.gitignore'), '*.log\n');
+  await fs.writeFile(path.join(workspace, 'ignored.log'), 'ignored');
+  await fs.writeFile(path.join(workspace, 'tracked.log'), 'tracked despite the ignore rule');
+  execFileSync('git', ['add', '-f', '--', 'tracked.log'], { cwd: workspace });
+  await fs.writeFile(path.join(workspace, 'visible.txt'), 'unignored');
+  await fs.writeFile(path.join(workspace, '.env'), 'PRIVATE=example');
+  await fs.writeFile(path.join(workspace, 'train.py'), 'print("training")\n');
+  const token = await login(workspace);
+  const job = await submit(token);
+  assert.equal((await waitForJob(token, job.id)).state, 'COMPLETED');
+  const names = await fs.readdir(path.join(workspace, '.hub', 'snapshots', job.snapshotId));
+  assert.ok(names.includes('tracked.log'));
+  assert.ok(names.includes('visible.txt'));
+  assert.ok(!names.includes('ignored.log'));
+  assert.ok(!names.includes('.env'));
+});
+
+test('local snapshot limits reject excessive input and retained storage before copying', async (t) => {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), 'gridhelm-snapshot-limits-'));
+  t.after(() => fs.rm(root, { recursive: true, force: true }));
+  const workspace = path.join(root, 'workspace');
+  const snapshots = path.join(root, 'snapshots');
+  await fs.mkdir(workspace);
+  await fs.mkdir(snapshots);
+  await fs.writeFile(path.join(workspace, 'a.txt'), 'abc');
+  await fs.writeFile(path.join(workspace, 'b.txt'), 'def');
+  assert.throws(() => prepareLocalSnapshot(workspace, undefined, { files: 1, bytes: 20 }), /file or byte limit/);
+  assert.throws(() => prepareLocalSnapshot(workspace, undefined, { files: 5, bytes: 5 }), /file or byte limit/);
+  const manifest = prepareLocalSnapshot(workspace);
+  assert.equal(manifest.totalBytes, 6);
+  await fs.writeFile(path.join(snapshots, 'retained.txt'), 'abc');
+  assert.throws(() => enforceLocalSnapshotBudget(snapshots, manifest, { files: 10, bytes: 8 }), /storage is full/);
+  assert.throws(() => enforceLocalSnapshotBudget(snapshots, manifest, { files: 2, bytes: 100 }), /storage is full/);
+  assert.deepEqual(await fs.readdir(snapshots), ['retained.txt']);
+});
+
+test('local retention removes only an older terminal copy for the same owner', { timeout: 15000 }, async (t) => {
+  const { workspace } = await startServer(t);
+  const hub = path.join(workspace, '.hub');
+  const copies = path.join(hub, 'run-work');
+  const records = path.join(hub, 'runs');
+  const markers = path.join(hub, 'run-retention');
+  for (const directory of [copies, records, markers]) await fs.mkdir(directory, { recursive: true });
+  const old = Date.now() - 31 * 24 * 60 * 60 * 1000;
+  const fixtures = [
+    ['job-oldown', 'test', 'FINISHED', old],
+    ['job-recent', 'test', 'FINISHED', Date.now()],
+    ['job-others', 'other', 'FINISHED', old],
+    ['job-oldunk', 'test', 'RUNNING', old],
+  ] as const;
+  for (const [directory, owner, status, completedAt] of fixtures) {
+    await fs.mkdir(path.join(copies, directory));
+    const runId = 'run-' + directory;
+    await fs.writeFile(path.join(records, runId + '.json'), JSON.stringify({
+      id: runId, jobId: directory, user: owner, status, isBest: false, notes: [], series: [], artifacts: [],
+    }));
+    await fs.writeFile(path.join(markers, directory + '.json'), JSON.stringify({ owner, runId, jobId: directory, completedAt }));
+  }
+  await fs.mkdir(path.join(copies, 'job-idless'));
+  await fs.writeFile(path.join(workspace, 'train.py'), 'print("training")\n');
+  const token = await login(workspace);
+  const job = await submit(token);
+  assert.equal((await waitForJob(token, job.id)).state, 'COMPLETED');
+  const names = await fs.readdir(copies);
+  assert.ok(!names.includes('job-oldown'));
+  for (const directory of ['job-recent', 'job-others', 'job-oldunk', 'job-idless']) assert.ok(names.includes(directory));
+});
+
+test('an abandoned session expires without killing the running local job', { timeout: 15000 }, async (t) => {
+  const { workspace, advanceClock } = await startServer(t, { controlledClock: true });
+  await fs.writeFile(path.join(workspace, 'train.py'), 'import time\ntime.sleep(1)\nprint("finished", flush=True)\n');
+  const token = await login(workspace);
+  const job = await submit(token);
+  advanceClock(6 * 60 * 1000);
+  await delay(200);
+  const expired = await fetch(origin + '/api/cluster/state', { headers: { Authorization: 'Bearer ' + token } });
+  assert.equal(expired.status, 401);
+  await delay(1000);
+  const observer = await login(workspace);
+  const state = await request<ClusterState>('/api/cluster/state', observer);
+  assert.equal(state.runs.find((run) => run.id === job.mlflowRunId)?.status, 'FINISHED');
+});
+
+test('a returning owner can cancel an active local job after the first session expires', { timeout: 15000 }, async (t) => {
+  const { workspace, advanceClock } = await startServer(t, { controlledClock: true });
+  await fs.writeFile(path.join(workspace, 'train.py'), 'import time\ntime.sleep(30)\n');
+  const original = await login(workspace);
+  const job = await submit(original);
+  advanceClock(6 * 60 * 1000);
+  await delay(200);
+  const expired = await fetch(origin + '/api/cluster/state', { headers: { Authorization: 'Bearer ' + original } });
+  assert.equal(expired.status, 401);
+
+  const separate = path.join(path.dirname(workspace), 'separate-workspace');
+  await fs.mkdir(separate);
+  const [owner, otherUser, otherWorkspace, ownerPeer] = await Promise.all([
+    login(path.join(workspace, '.')), login(workspace, 'other'), login(separate), login(workspace),
+  ]);
+  const route = '/api/cluster/jobs/' + job.id + '/cancel';
+  for (const token of [otherUser, otherWorkspace]) {
+    const state = await request<ClusterState>('/api/cluster/state', token);
+    assert.ok(state.jobs.every((entry) => entry.id !== job.id));
+    const forbidden = await fetch(origin + route, { method: 'POST', headers: { Authorization: 'Bearer ' + token } });
+    assert.equal(forbidden.status, 404);
+  }
+  await request('/api/auth/logout', ownerPeer, {});
+  const reattached = await request<ClusterState>('/api/cluster/state', owner);
+  assert.equal(reattached.jobs.find((entry) => entry.id === job.id)?.state, 'RUNNING');
+  const accepted = await request<{ state: ClusterState }>(route, owner, {});
+  assert.equal(accepted.state.jobs.find((entry) => entry.id === job.id)?.state, 'RUNNING');
+  assert.equal((await waitForJob(owner, job.id)).state, 'CANCELLED');
+  const ended = await request<ClusterState>('/api/cluster/state', owner);
+  assert.equal(ended.runs.find((run) => run.id === job.mlflowRunId)?.status, 'FAILED');
+  const observer = await login(workspace);
+  const fresh = await request<ClusterState>('/api/cluster/state', observer);
+  assert.ok(fresh.jobs.every((entry) => entry.id !== job.id));
+});
+
+test('saving a stale edit rejects deleted files and bounds large conflict responses', { timeout: 15000 }, async (t) => {
+  const { workspace } = await startServer(t);
+  const filename = path.join(workspace, 'train.py');
+  await fs.writeFile(filename, 'print("before")\n');
+  const token = await login(workspace);
+  const state = await request<ClusterState>('/api/cluster/state', token);
+  assert.equal(state.activeFile?.path, 'train.py');
+  const expectedMtimeMs = state.activeFile.modifiedAtMs;
+  await fs.unlink(filename);
+  const save = await fetch(origin + '/api/cluster/files/save', {
+    method: 'POST',
+    headers: { Authorization: 'Bearer ' + token, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ path: 'train.py', content: 'print("after")\n', expectedMtimeMs }),
+  });
+  assert.equal(save.status, 409);
+  assert.equal((await save.json()).conflict, true);
+  await assert.rejects(fs.stat(filename), { code: 'ENOENT' });
+
+  await fs.writeFile(filename, Buffer.alloc(2 * 1024 * 1024 + 1, 'x'));
+  await fs.utimes(filename, (expectedMtimeMs + 10000) / 1000, (expectedMtimeMs + 10000) / 1000);
+  const conflict = await fetch(origin + '/api/cluster/files/save', {
+    method: 'POST',
+    headers: { Authorization: 'Bearer ' + token, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ path: 'train.py', content: 'print("after")\n', expectedMtimeMs }),
+  });
+  assert.equal(conflict.status, 409);
+  const result = await conflict.json();
+  assert.match(result.error, /2 MB/);
+  assert.equal(result.serverContent, undefined);
+  assert.equal((await fs.stat(filename)).size, 2 * 1024 * 1024 + 1);
+});

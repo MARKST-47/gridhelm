@@ -1,0 +1,303 @@
+import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import test from 'node:test';
+import { isLocalRequest, resolveWorkspacePath } from '../workspaceSecurity.ts';
+import { makeSlurmScript, parseJobRequest } from '../slurm.ts';
+import { CLUSTER_AGENT_PY } from '../src/data/agentScript.ts';
+
+test('browser requests must address the local app from its own origin', () => {
+  assert.equal(isLocalRequest('localhost:3000', 'http://localhost:3000', 'same-origin', 3000), true);
+  assert.equal(isLocalRequest('127.0.0.1:3000', undefined, undefined, 3000), true);
+  assert.equal(isLocalRequest('other.test:3000', undefined, undefined, 3000), false);
+  assert.equal(isLocalRequest('localhost:3000', 'http://other.test', 'cross-site', 3000), false);
+});
+
+test('workspace paths support new files and keep internal metadata private', (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'gridhelm-test-'));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const workspace = path.join(root, 'workspace');
+  const outside = path.join(root, 'outside');
+  fs.mkdirSync(workspace);
+  fs.mkdirSync(outside);
+  fs.symlinkSync(outside, path.join(workspace, 'linked'), 'junction');
+  assert.equal(resolveWorkspacePath(workspace, 'new/file.py'), path.join(fs.realpathSync.native(workspace), 'new', 'file.py'));
+  assert.throws(() => resolveWorkspacePath(workspace, 'linked/file.py'));
+  assert.throws(() => resolveWorkspacePath(workspace, '.git/config'));
+});
+
+test('default Slurm script runs from the isolated job directory', () => {
+  const job = parseJobRequest({
+    name: 'training', script: 'src/train.py', partition: 'gpu-a100', gpus: 2, memoryGb: 64, timeLimit: '04:00:00',
+  });
+  const script = makeSlurmScript(job, 'snap-1234567890abcdef');
+  assert.match(script, /cd -- "\$\{GRIDHELM_RUN_DIRECTORY:\?[^}]+\}"/);
+  assert.match(script, /export GRIDHELM_SNAPSHOT='snap-1234567890abcdef'/);
+  assert.match(script, /torchrun --nproc_per_node=2 -- 'src\/train.py'/);
+  assert.doesNotMatch(script, /auto-freeze/);
+});
+
+test('the Python agent isolates each Slurm attempt and retains terminal accounting', () => {
+  const testCode = [
+    CLUSTER_AGENT_PY.replace(/if __name__ == "__main__":\s*main\(\)/, ''),
+    'import tempfile',
+    'from unittest.mock import patch',
+    'with tempfile.TemporaryDirectory() as root:',
+    '    WORKSPACE_ROOT = Path(root).resolve()',
+    '    (WORKSPACE_ROOT / "train.py").write_text("print(1)")',
+    '    (WORKSPACE_ROOT / ".env").write_text("CONFIG=local")',
+    '    snap_id = "snap-1234567890abcdef"',
+    '    manifest = create_snapshot(snap_id, "train.py")',
+    '    frozen = Path(manifest["snapshotPath"])',
+    '    (WORKSPACE_ROOT / "train.py").write_text("print(2)")',
+    '    assert (frozen / "train.py").read_text() == "print(1)"',
+    '    assert not (frozen / ".env").exists()',
+    '    if os.name != "nt": assert frozen.stat().st_mode & 0o777 == 0o700',
+    '    result = subprocess.CompletedProcess(["sbatch"], 0, "123;cluster", "")',
+    '    with patch.object(subprocess, "run", return_value=result) as sbatch:',
+    '        job = {"name": "test", "script": "train.py", "snapshot": {"diffPreview": "private diff"}}',
+    '        assert submit_sbatch("#!/bin/bash", snap_id, job)["jobId"] == "123"',
+    '        assert sbatch.call_args.kwargs["env"]["GRIDHELM_SNAPSHOT"] == snap_id',
+    '        run_dir = Path(sbatch.call_args.kwargs["env"]["GRIDHELM_RUN_DIRECTORY"])',
+    '        assert f"--chdir={run_dir}" in sbatch.call_args.args[0]',
+    '        (run_dir / "train.py").write_text("print(3)")',
+    '        assert (frozen / "train.py").read_text() == "print(1)"',
+    '    if os.name != "nt": assert (WORKSPACE_ROOT / ".hub/jobs/123.json").stat().st_mode & 0o777 == 0o600',
+    '    summary = json.loads((WORKSPACE_ROOT / ".hub/job-summaries/123.json").read_text())',
+    '    assert summary["name"] == "test"',
+    '    assert all(key not in summary for key in ("script", "slurmScript", "snapshot", "snapshotId"))',
+    '    outcome = (0, f"123|COMPLETED|00:00:02|{run_dir}", "")',
+    '    with patch("__main__.run_cmd", return_value=outcome):',
+    '        record = job_history([])["records"][0]',
+    '        assert record["snapshotId"] == snap_id and record["state"] == "COMPLETED"',
+    '    with patch("__main__.run_cmd", return_value=(1, "", "accounting unavailable")):',
+    '        assert job_history([])["records"][0]["state"] == "COMPLETED"',
+    '    (run_dir / "slurm-123.out").write_text("Epoch 1/1")',
+    '    assert handle_request({"method": "tail_log", "params": {"jobId": "123"}})["lines"] == ["Epoch 1/1"]',
+    '    retry = subprocess.CompletedProcess(["sbatch"], 0, "124;cluster", "")',
+    '    with patch.object(subprocess, "run", return_value=retry) as sbatch:',
+    '        assert resubmit_job("123")["jobId"] == "124"',
+    '        retry_dir = Path(sbatch.call_args.kwargs["env"]["GRIDHELM_RUN_DIRECTORY"])',
+    '        assert retry_dir != run_dir and (retry_dir / "train.py").read_text() == "print(1)"',
+    '        assert sbatch.call_args.kwargs["input"] == "#!/bin/bash"',
+    '    new_record = json.loads((WORKSPACE_ROOT / ".hub/jobs/124.json").read_text())',
+    '    assert "state" not in new_record and "runtime" not in new_record',
+    '    reused = subprocess.CompletedProcess(["sbatch"], 0, "123;cluster", "")',
+    '    with patch.object(subprocess, "run", return_value=reused) as sbatch:',
+    '        accepted = submit_sbatch("#!/bin/bash", snap_id, {"name": "new attempt"})',
+    '        assert accepted["jobId"] == "123" and "warning" not in accepted',
+    '        new_dir = Path(sbatch.call_args.kwargs["env"]["GRIDHELM_RUN_DIRECTORY"])',
+    '    with patch("__main__.run_cmd", return_value=outcome):',
+    '        replacement = next(item for item in job_history([])["records"] if item["id"] == "123")',
+    '        assert replacement["name"] == "new attempt" and "state" not in replacement',
+    '        assert replacement["recordKey"] == accepted["recordKey"]',
+    '    archived = list((WORKSPACE_ROOT / ".hub/job-archive/private").glob("123-*.json"))',
+    '    assert len(archived) == 1 and json.loads(archived[0].read_text())["name"] == "test"',
+    '    old_key = json.loads(archived[0].read_text())["recordKey"]',
+    '    status = json.loads((WORKSPACE_ROOT / ".hub/job-status" / f"{old_key}.json").read_text())',
+    '    assert status["state"] == "COMPLETED"',
+    '    mismatched = (0, f"123|external|user|RUNNING|0:01|1:00|1|node|debug|now|{run_dir}", "")',
+    '    with patch("__main__.run_cmd", return_value=mismatched), patch("__main__.read_hub_state", return_value={"team": []}):',
+    '        live = query_squeue()["jobs"][0]',
+    '        assert live["recordKey"] != accepted["recordKey"]',
+    '        assert all(item["id"] != "123" for item in job_history(["123"], {"123": live["recordKey"]})["records"])',
+    '    assert new_dir != run_dir',
+    '    for method in ("tail_log", "resubmit_job"):',
+    '        try:',
+    '            handle_request({"method": method, "params": {"jobId": "123", "recordKey": old_key}})',
+    '        except ValueError as error:',
+    '            assert "different attempt" in str(error)',
+    '        else:',
+    '            raise AssertionError("Stale job identity was accepted")',
+    '    original = (WORKSPACE_ROOT / ".hub/jobs/123.json").read_bytes()',
+    '    with patch.object(subprocess, "run", return_value=reused), patch("__main__.archive_job_record", side_effect=ValueError("owned by another SSH user")):',
+    '        peer_reuse = submit_sbatch("#!/bin/bash", snap_id, {"name": "new owner attempt"})',
+    '        assert "warning" not in peer_reuse',
+    '    peer_key = peer_reuse["recordKey"]',
+    '    assert (WORKSPACE_ROOT / ".hub/jobs/123.json").read_bytes() == original',
+    '    assert (WORKSPACE_ROOT / f".hub/job-summaries/123-{peer_key}.json").exists()',
+    '    assert private_job_record("123", peer_key)["name"] == "new owner attempt"',
+    '    with patch("__main__.run_cmd", return_value=(1, "", "accounting unavailable")):',
+    '        assert next(r for r in job_history(["123"], {"123": peer_key})["records"] if r["id"] == "123")["name"] == "new owner attempt"',
+    '        assert next(r for r in job_history([])["records"] if r["id"] == "123")["name"] == "new owner attempt"',
+    '    with patch.object(subprocess, "run", return_value=reused), patch("__main__.write_job_json", side_effect=OSError("unavailable")):',
+    '        unrecorded = submit_sbatch("#!/bin/bash", snap_id, {"name": "unrecorded attempt"})',
+    '        assert unrecorded["jobId"] == "123" and "warning" in unrecorded',
+    '    with patch("__main__.run_cmd", return_value=(1, "", "accounting unavailable")):',
+    '        assert all(item["id"] != "123" for item in job_history([])["records"])',
+  ].join('\n');
+  const python = process.platform === 'win32' ? 'python' : 'python3';
+  const result = spawnSync(python, ['-'], { input: testCode, encoding: 'utf8' });
+  assert.ifError(result.error);
+  assert.equal(result.status, 0, result.stderr);
+});
+
+test('active Slurm records survive the recent-history limit', () => {
+  const testCode = [
+    CLUSTER_AGENT_PY.replace(/if __name__ == "__main__":\s*main\(\)/, ''),
+    'import tempfile',
+    'from unittest.mock import patch',
+    'with tempfile.TemporaryDirectory() as root:',
+    '    WORKSPACE_ROOT = Path(root).resolve()',
+    '    jobs_dir = WORKSPACE_ROOT / ".hub/jobs"',
+    '    for job_id in range(1, 62):',
+    '        key = f"{job_id:064x}"',
+    '        write_job_json(jobs_dir / f"{job_id}.json", {"id": str(job_id), "recordKey": key, "state": "RUNNING", "executionVersion": 2}, 0o600)',
+    '    with patch("__main__.run_cmd", return_value=(1, "", "accounting unavailable")):',
+    '        records = job_history(["1"], {"1": f"{1:064x}"})["records"]',
+    '    ids = {record["id"] for record in records}',
+    '    assert len(ids) == 51 and "1" in ids and "11" not in ids',
+  ].join('\n');
+  const python = process.platform === 'win32' ? 'python' : 'python3';
+  const result = spawnSync(python, ['-'], { input: testCode, encoding: 'utf8' });
+  assert.ifError(result.error);
+  assert.equal(result.status, 0, result.stderr);
+});
+
+test('remote snapshots honor Git ignores and reject storage limits before copying or submitting', () => {
+  const testCode = [
+    CLUSTER_AGENT_PY.replace(/if __name__ == "__main__":\s*main\(\)/, ''),
+    'import tempfile',
+    'from unittest.mock import patch',
+    'with tempfile.TemporaryDirectory() as root:',
+    '    WORKSPACE_ROOT = Path(root).resolve()',
+    '    assert run_cmd(["git", "init"])[0] == 0',
+    '    (WORKSPACE_ROOT / ".gitignore").write_text("ignored.bin")',
+    '    (WORKSPACE_ROOT / "ignored.bin").write_text("not project code")',
+    '    (WORKSPACE_ROOT / "tracked.py").write_text("tracked")',
+    '    assert run_cmd(["git", "add", "--", "tracked.py"])[0] == 0',
+    '    (WORKSPACE_ROOT / "train.py").write_text("train")',
+    '    snap_id = "snap-1234567890abcdef"',
+    '    frozen = Path(create_snapshot(snap_id, "train.py")["snapshotPath"])',
+    '    assert (frozen / "train.py").is_file() and (frozen / "tracked.py").is_file()',
+    '    assert not (frozen / "ignored.bin").exists()',
+    '    second = "snap-2234567890abcdef"',
+    '    with patch("__main__.SNAPSHOT_MAX_BYTES", 2):',
+    '        try: create_snapshot(second, "train.py")',
+    '        except ValueError as error: assert "512 MiB" in str(error)',
+    '        else: raise AssertionError("Oversized source was accepted")',
+    '    assert not (frozen.parent / second).exists()',
+    '    with patch("__main__.RETAINED_SNAPSHOT_MAX_BYTES", 1):',
+    '        try: create_snapshot(second, "train.py")',
+    '        except ValueError as error: assert "retained snapshot budget" in str(error)',
+    '        else: raise AssertionError("Retained snapshots did not count towards the aggregate budget")',
+    '    assert not (frozen.parent / second).exists()',
+    '    with patch("__main__.preflight_hub", side_effect=ValueError("shared .hub permissions")), patch.object(subprocess, "run") as command:',
+    '        try: submit_sbatch("#!/bin/bash", snap_id)',
+    '        except ValueError as error: assert "shared .hub permissions" in str(error)',
+    '        else: raise AssertionError("Submission proceeded without a writable shared hub")',
+    '        assert not command.called',
+    '    subfolder = WORKSPACE_ROOT / "nested"',
+    '    subfolder.mkdir()',
+    '    (subfolder / "train.py").write_text("nested")',
+    '    (subfolder / "ignored.bin").write_text("ignored from the parent Git root")',
+    '    WORKSPACE_ROOT = subfolder',
+    '    nested = Path(create_snapshot(second, "train.py")["snapshotPath"])',
+    '    assert (nested / "train.py").is_file() and not (nested / "ignored.bin").exists()',
+    '    with patch("__main__.run_cmd", return_value=(1, "", "Git unavailable")):',
+    '        try: snapshot_plan(subfolder, git_source=True)',
+    '        except ValueError as error: assert "Git workspace" in str(error)',
+    '        else: raise AssertionError("Nested Git workspace fell back to copying ignored files")',
+    '    if os.name == "posix":',
+    '        workspace = Path(root) / "group-project"',
+    '        workspace.mkdir()',
+    '        workspace.chmod(0o2770)',
+    '        WORKSPACE_ROOT = workspace',
+    '        previous_umask = os.umask(0o022)',
+    '        try: preflight_hub("jobs")',
+    '        finally: os.umask(previous_umask)',
+    '        jobs = workspace / ".hub/jobs"',
+    '        assert jobs.stat().st_gid == workspace.stat().st_gid and jobs.stat().st_mode & 0o070 == 0o070',
+    '        jobs.chmod(0o2750)',
+    '        try: preflight_hub("jobs")',
+    '        except ValueError as error: assert "project group" in str(error)',
+    '        else: raise AssertionError("A misconfigured directory passed permission checks")',
+    '        assert jobs.stat().st_mode & 0o777 == 0o750',
+  ].join('\n');
+  const python = process.platform === 'win32' ? 'python' : 'python3';
+  const result = spawnSync(python, ['-'], { input: testCode, encoding: 'utf8' });
+  assert.ifError(result.error);
+  assert.equal(result.status, 0, result.stderr);
+});
+
+test('remote run notes persist per owner and retention protects active attempts', () => {
+  const testCode = [
+    CLUSTER_AGENT_PY.replace(/if __name__ == "__main__":\s*main\(\)/, ''),
+    'import tempfile',
+    'from unittest.mock import patch',
+    'with tempfile.TemporaryDirectory() as root:',
+    '    WORKSPACE_ROOT = Path(root).resolve()',
+    '    name = "snap-1234567890abcdef-private"',
+    '    run_dir = WORKSPACE_ROOT / ".hub/runs" / name',
+    '    run_dir.mkdir(mode=0o700, parents=True)',
+    '    key = workdir_record_key(run_dir)',
+    '    record = {"id": "123", "executionVersion": 2, "recordKey": key, "name": "training"}',
+    '    write_job_json(WORKSPACE_ROOT / ".hub/jobs/123.json", record, 0o600)',
+    '    note = {"id": "note-1", "author": "test", "text": "converged", "timestamp": "2026-01-01T00:00:00Z"}',
+    '    params = {"jobId": "123", "recordKey": key}',
+    '    assert handle_request({"method": "run_note", "params": {**params, "note": note}})["notes"] == [note]',
+    '    assert handle_request({"method": "run_note", "params": {**params, "note": note}})["notes"] == [note]',
+    '    for _ in range(2):',
+    '        assert handle_request({"method": "run_best", "params": {**params, "selected": True}})["isBest"] is True',
+    '    assert "notes" not in job_summary(record) and "isBest" not in job_summary(record)',
+    '    with patch("__main__.run_cmd", return_value=(1, "", "accounting unavailable")):',
+    '        history = job_history(["123"], {"123": key})["records"][0]',
+    '        assert history["notes"] == [note] and history["isBest"] is True',
+    '    assert not handle_request({"method": "run_best", "params": {**params, "selected": False}})["isBest"]',
+    '    status_path = WORKSPACE_ROOT / ".hub/job-status" / f"{key}.json"',
+    '    now = int(time.time())',
+    '    old = now - RUN_RETENTION_SECONDS - 30',
+    '    write_job_json(status_path, {"id": key, "jobId": "123", "state": "COMPLETED", "observedAt": old}, 0o644)',
+    '    os.utime(run_dir, (old, old))',
+    '    prune_finished_runs(set(), {}, now + 3601)',
+    '    assert run_dir.is_dir(), "Team-visible accounting must not authorize deletion"',
+    '    evidence = run_state_directory(create=True) / "terminal" / f"{key}.json"',
+    '    write_job_json(evidence, {"id": key, "jobId": "123", "state": "COMPLETED", "observedAt": old}, 0o600)',
+    '    prune_finished_runs({"123"}, {"123": key}, now + 7202)',
+    '    assert run_dir.is_dir()',
+    '    prune_finished_runs(set(), {}, now + 10803)',
+    '    assert not run_dir.exists() and status_path.exists()',
+  ].join('\n');
+  const python = process.platform === 'win32' ? 'python' : 'python3';
+  const result = spawnSync(python, ['-'], { input: testCode, encoding: 'utf8' });
+  assert.ifError(result.error);
+  assert.equal(result.status, 0, result.stderr);
+});
+
+test('the Python agent preserves unrelated staging and rejects saves to deleted files', () => {
+  const testCode = [
+    CLUSTER_AGENT_PY.replace(/if __name__ == "__main__":\s*main\(\)/, ''),
+    'import tempfile',
+    'with tempfile.TemporaryDirectory() as root:',
+    '    WORKSPACE_ROOT = Path(root).resolve()',
+    '    conflict = write_file("removed.py", "stale draft", expected_mtime_ms=17)',
+    '    assert conflict["conflict"] and not (WORKSPACE_ROOT / "removed.py").exists()',
+    '    oversized = WORKSPACE_ROOT / "external.py"',
+    '    oversized.write_bytes(b"x" * (INLINE_FILE_MAX_BYTES + 1))',
+    '    conflict = write_file("external.py", "stale draft", expected_mtime_ms=17)',
+    '    assert conflict["conflict"] and "serverContent" not in conflict and "exceeds 2 MB" in conflict["error"]',
+    '    assert oversized.stat().st_size == INLINE_FILE_MAX_BYTES + 1',
+    '    assert run_cmd(["git", "init"])[0] == 0',
+    '    assert run_cmd(["git", "config", "user.name", "GridHelm"])[0] == 0',
+    '    assert run_cmd(["git", "config", "user.email", "test@example.org"])[0] == 0',
+    '    for name in ["chosen.py", "other.py", ".env"]:',
+    '        (WORKSPACE_ROOT / name).write_text("example")',
+    '    assert run_cmd(["git", "add", "--", "other.py"])[0] == 0',
+    '    params = {"message": "Reviewed file", "paths": ["chosen.py"]}',
+    '    assert not handle_request({"method": "git_commit", "params": params})["ok"]',
+    '    assert run_cmd(["git", "diff", "--cached", "--name-only"])[1] == "other.py"',
+    '    assert run_cmd(["git", "update-index", "--force-remove", "--", "other.py"])[0] == 0',
+    '    assert run_cmd(["git", "add", "--", ".env"])[0] == 0',
+    '    assert not handle_request({"method": "git_commit", "params": {**params, "paths": ["chosen.py", ".env"]}})["ok"]',
+    '    assert run_cmd(["git", "diff", "--cached", "--name-only"])[1] == ".env"',
+    '    assert run_cmd(["git", "update-index", "--force-remove", "--", ".env"])[0] == 0',
+    '    assert handle_request({"method": "git_commit", "params": params})["ok"]',
+    '    assert run_cmd(["git", "ls-tree", "--name-only", "HEAD"])[1] == "chosen.py"',
+  ].join('\n');
+  const python = process.platform === 'win32' ? 'python' : 'python3';
+  const result = spawnSync(python, ['-'], { input: testCode, encoding: 'utf8' });
+  assert.ifError(result.error);
+  assert.equal(result.status, 0, result.stderr);
+});
