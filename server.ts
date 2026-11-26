@@ -1,0 +1,2806 @@
+import express from 'express';
+import http from 'http';
+import path from 'path';
+import fs from 'fs';
+import crypto from 'crypto';
+import net from 'net';
+import { execFile, spawn, type ChildProcess, type ChildProcessWithoutNullStreams } from 'child_process';
+import { promisify } from 'util';
+import dotenv from 'dotenv';
+import { isLocalRequest, resolveWorkspacePath, validateWorkspacePath } from './workspaceSecurity.ts';
+import { commitReviewedPaths, isProtectedGitPath, readGitChanges } from './gitWorkspace.ts';
+import { copyLocalSnapshot, enforceLocalSnapshotBudget, localGitSnapshotCandidates, prepareLocalSnapshot, removeLocalCopy } from './localSnapshot.ts';
+import { makeSlurmScript, parseJobRequest } from './slurm.ts';
+import { matchesSlurmAction, observeSlurmQueue, reconcileSlurmState, sameSlurmRecord, schedulerState } from './slurmStatus.ts';
+import { CLUSTER_AGENT_PY } from './src/data/agentScript.ts';
+import type {
+  ActivityEvent,
+  ClusterConnectionMode,
+  ClusterState,
+  CodeSnapshot,
+  EditMode,
+  ExperimentRun,
+  FileNote,
+  FolderEntry,
+  GitCommit,
+  GpuDevice,
+  IncomingUpdate,
+  JobPreset,
+  MetricPoint,
+  PanelId,
+  SlurmJob,
+  TeamMember,
+  WorkspaceFile,
+} from './src/types/cluster.ts';
+
+dotenv.config();
+
+const execFileAsync = promisify(execFile);
+
+const app = express();
+const PORT = 3000;
+const HOST = '127.0.0.1';
+const MAX_EDITOR_BYTES = 2 * 1024 * 1024;
+const post = (route: string, ...handlers: express.RequestHandler[]) => app.post(route, ...handlers.map(
+  (handler): express.RequestHandler => (req, res, next) => {
+    Promise.resolve(handler(req, res, next)).catch(next);
+  },
+));
+
+app.disable('x-powered-by');
+app.use((req, res, next) => {
+  if (!isLocalRequest(req.headers.host, req.headers.origin, req.get('Sec-Fetch-Site'), PORT)) {
+    res.status(403).json({ error: 'GridHelm is available only from its local origin.' });
+    return;
+  }
+  res.setHeader('X-Content-Type-Options', 'nosniff');
+  res.setHeader('X-Frame-Options', 'DENY');
+  res.setHeader('Referrer-Policy', 'no-referrer');
+  if (req.path.startsWith('/api/')) res.setHeader('Cache-Control', 'no-store');
+  next();
+});
+app.use(express.json({ limit: '2mb' }));
+
+const SAFE_HOST_RE = /^[a-zA-Z0-9_][a-zA-Z0-9._-]*$/;
+const SAFE_USER_RE = /^[a-zA-Z0-9_][a-zA-Z0-9._-]*$/;
+const SAFE_PATH_RE = /^[a-zA-Z0-9._/~:-]+$/;
+const SAFE_JUMP_RE = /^[a-zA-Z0-9_][a-zA-Z0-9._@-]*$/;
+const SAFE_BRANCH_RE = /^[a-zA-Z0-9_][a-zA-Z0-9._/-]*$/;
+
+const BLOCKED_LOCAL_PREFIXES = [
+  '/',
+  '/bin',
+  '/boot',
+  '/dev',
+  '/etc',
+  '/lib',
+  '/lib64',
+  '/proc',
+  '/root',
+  '/sbin',
+  '/sys',
+  '/usr',
+  '/var/run',
+];
+
+const IGNORED_DIRS = new Set(['.git', '__pycache__', 'checkpoints', '.venv', '.hub', 'node_modules']);
+
+interface LocalJobProc {
+  proc: ChildProcess;
+  job: SlurmJob;
+  runDirectory: string;
+  startedAtMs: number;
+  submittedBy: string;
+  cancellationRequested: boolean;
+  stopTimer?: NodeJS.Timeout;
+}
+
+interface ClusterJobRecord {
+  id: string;
+  name: string;
+  user: string;
+  script?: string;
+  partition: string;
+  gpus?: number;
+  gpuType?: string;
+  memoryGb?: number;
+  timeLimit?: string;
+  submittedAt: string;
+  snapshot?: CodeSnapshot;
+  snapshotId?: string;
+  slurmScript?: string;
+  shared?: boolean;
+  executionVersion?: number;
+  recordKey?: string;
+  notes?: FileNote[];
+  isBest?: boolean;
+  state?: string;
+  runtime?: string;
+}
+
+interface SshLogCursor {
+  file: string;
+  offset: number;
+  discard?: boolean;
+}
+
+interface SessionContext {
+  token: string;
+  mode: ClusterConnectionMode;
+  state: ClusterState;
+  currentDir: string;
+  selectedFilePath: string | null;
+  sseClients: Set<express.Response>;
+  sshProcess: ChildProcessWithoutNullStreams | null;
+  mlflowForwardProcess: ChildProcess | null;
+  sshBuffer: string;
+  rpcSeq: number;
+  pendingRpc: Map<number, { resolve: (val: unknown) => void; reject: (err: Error) => void; timer: NodeJS.Timeout }>;
+  activeRequests: number;
+  lastActiveAt: number;
+  pollTimer: NodeJS.Timeout | null;
+  sshArgs?: string[];
+  sshPort?: number;
+  sshRefreshPending?: boolean;
+  nextQueueRefresh?: number;
+  queueRefreshSequence?: number;
+  annotationRevision?: number;
+  nextWorkspaceRefresh?: number;
+  nextSshRetry?: number;
+  focusedJobId?: string;
+  sshLogCursors?: Map<string, SshLogCursor>;
+  fileSelectionVersion?: number;
+  connectionPending?: Promise<void>;
+}
+
+const sessions = new Map<string, SessionContext>();
+const localJobsByWorkspace = new Map<string, Map<string, LocalJobProc>>();
+const eventState = new WeakMap<express.Response, Map<string, string>>();
+const SESSION_IDLE_MS = 5 * 60 * 1000;
+
+setInterval(() => {
+  const now = Date.now();
+  for (const [token, session] of sessions) {
+    if (!session.activeRequests && now - session.lastActiveAt >= SESSION_IDLE_MS) {
+      destroySession(token, true);
+    }
+  }
+}, 30000).unref();
+
+function extractBearerToken(req: express.Request): string | null {
+  const header = req.headers.authorization;
+  if (typeof header === 'string' && header.startsWith('Bearer ')) {
+    return header.slice(7).trim() || null;
+  }
+  return null;
+}
+
+function getSessionFromReq(req: express.Request): SessionContext | null {
+  const token = extractBearerToken(req);
+  if (!token) return null;
+  return sessions.get(token) || null;
+}
+
+function requireAuth(req: express.Request, res: express.Response, next: express.NextFunction) {
+  const session = getSessionFromReq(req);
+  if (!session) {
+    res.status(401).json({ error: 'Authentication required. Please log in to a cluster or workspace.' });
+    return;
+  }
+  session.activeRequests++;
+  session.lastActiveAt = Date.now();
+  res.once('close', () => {
+    session.activeRequests--;
+    session.lastActiveAt = Date.now();
+  });
+  (req as express.Request & { clusterSession: SessionContext }).clusterSession = session;
+  next();
+}
+
+function getCtx(req: express.Request): SessionContext {
+  return (req as express.Request & { clusterSession: SessionContext }).clusterSession;
+}
+
+function formatDuration(totalSeconds: number): string {
+  const hrs = Math.floor(totalSeconds / 3600);
+  const mins = Math.floor((totalSeconds % 3600) / 60);
+  const secs = totalSeconds % 60;
+  return [hrs, mins, secs].map((n) => String(n).padStart(2, '0')).join(':');
+}
+
+function detectLanguage(filePath: string): WorkspaceFile['language'] {
+  const lower = filePath.toLowerCase();
+  if (lower.endsWith('.py')) return 'python';
+  if (lower.endsWith('.yaml') || lower.endsWith('.yml')) return 'yaml';
+  if (lower.endsWith('.json')) return 'json';
+  if (lower.endsWith('.md')) return 'markdown';
+  return 'text';
+}
+
+const resolveSafeWorkspacePath = resolveWorkspacePath;
+
+function isAllowedLocalRoot(absPath: string): boolean {
+  const normalized = path.resolve(absPath);
+  if (normalized === path.parse(normalized).root) return false;
+  for (const blocked of BLOCKED_LOCAL_PREFIXES) {
+    if (blocked === '/' && normalized === '/') return false;
+    if (blocked !== '/' && (normalized === blocked || normalized.startsWith(blocked + path.sep))) {
+      return false;
+    }
+  }
+  return normalized.length > 1;
+}
+
+function broadcastState(session: SessionContext) {
+  if (!session.sseClients.size) return;
+  const entries = Object.entries(session.state).map(([key, value]) => [key, JSON.stringify(value)] as const);
+  for (const res of session.sseClients) {
+    try {
+      if (res.writableLength > 16 * 1024 * 1024) {
+        res.destroy();
+        continue;
+      }
+      const previous = eventState.get(res);
+      const changed = entries.filter(([key, value]) => previous?.get(key) !== value);
+      if (!changed.length) continue;
+      const fields = changed.map(([key, value]) => JSON.stringify(key) + ':' + (value ?? 'null'));
+      res.write('data: {' + fields.join(',') + '}\n\n');
+      eventState.set(res, new Map(entries));
+    } catch {
+      session.sseClients.delete(res);
+    }
+  }
+}
+
+function closeSshProcesses(session: SessionContext) {
+  for (const [, req] of session.pendingRpc) {
+    clearTimeout(req.timer);
+    req.reject(new Error('SSH connection closed'));
+  }
+  session.pendingRpc.clear();
+  if (session.sshProcess) {
+    session.sshProcess.kill();
+    session.sshProcess = null;
+  }
+  if (session.mlflowForwardProcess) {
+    session.mlflowForwardProcess.kill();
+    session.mlflowForwardProcess = null;
+  }
+  session.sshBuffer = '';
+}
+
+function destroySession(token: string, preserveLocalJobs = false) {
+  const session = sessions.get(token);
+  if (!session) return;
+  if (session.pollTimer) {
+    clearInterval(session.pollTimer);
+    session.pollTimer = null;
+  }
+  if (!preserveLocalJobs && session.mode === 'local') {
+    for (const record of localJobsFor(session)) {
+      if (record.submittedBy === token) requestLocalJobCancellation(record);
+    }
+  }
+  closeSshProcesses(session);
+  for (const res of session.sseClients) {
+    try {
+      res.end();
+    } catch {}
+  }
+  session.sseClients.clear();
+  sessions.delete(token);
+}
+
+function localJobsFor(session: SessionContext): LocalJobProc[] {
+  const workspaceJobs = localJobsByWorkspace.get(session.state.connection.worktreePath);
+  return workspaceJobs ? [...workspaceJobs.values()].filter(({ job }) => job.user === session.state.connection.user) : [];
+}
+
+function requestLocalJobCancellation(record: LocalJobProc): boolean {
+  if (record.cancellationRequested) return false;
+  const { proc } = record;
+  try {
+    if (proc.pid !== undefined && !proc.kill('SIGTERM')) return false;
+  } catch {
+    return false;
+  }
+  record.cancellationRequested = true;
+  record.job.estimatedStart = 'Cancellation requested';
+  record.stopTimer = setTimeout(() => {
+    try {
+      if (proc.exitCode === null && proc.signalCode === null) proc.kill('SIGKILL');
+    } catch {}
+    proc.stdout?.destroy();
+    proc.stderr?.destroy();
+  }, 5000);
+  record.stopTimer.unref();
+  return true;
+}
+
+function publishLocalJob(rootDir: string, job: SlurmJob, run?: ExperimentRun) {
+  for (const session of sessions.values()) {
+    if (session.mode !== 'local' || session.state.connection.worktreePath !== rootDir || session.state.connection.user !== job.user) continue;
+    if (!session.state.jobs.some((entry) => entry.id === job.id)) session.state.jobs.unshift(job);
+    if (run) {
+      const view = session.state.runs.find((entry) => entry.id === run.id);
+      if (view) {
+        view.status = run.status;
+        view.statusDetail = run.statusDetail;
+        view.duration = run.duration;
+        view.metrics = { ...run.metrics };
+        view.series = [...run.series];
+        view.artifacts = [...run.artifacts];
+      } else {
+        session.state.runs.unshift(structuredClone(run));
+      }
+    }
+    broadcastState(session);
+  }
+}
+
+function callAgent(session: SessionContext, method: string, params: Record<string, unknown> = {}): Promise<Record<string, unknown>> {
+  return new Promise((resolve, reject) => {
+    if (!session.sshProcess || session.sshProcess.killed) {
+      reject(new Error('SSH agent process is not running'));
+      return;
+    }
+    const id = ++session.rpcSeq;
+    const submitsJob = method === 'sbatch' || method === 'resubmit_job';
+    const timer = setTimeout(() => {
+      session.pendingRpc.delete(id);
+      reject(new Error(submitsJob ? 'Slurm submission timed out. Check the queue before retrying.' : 'Agent RPC timed out on ' + method));
+    }, method === 'create_snapshot' ? 120000 : submitsJob ? 25000 : 10000);
+
+    session.pendingRpc.set(id, {
+      resolve: (val) => resolve((val as Record<string, unknown>) || {}),
+      reject,
+      timer,
+    });
+    session.sshProcess.stdin.write(JSON.stringify({ id, method, params }) + '\n');
+  });
+}
+
+function mergeLineContent(current: string, incoming: string): string {
+  const curLines = current.split('\n');
+  const incLines = incoming.split('\n');
+  const merged: string[] = [];
+  const maxLen = Math.max(curLines.length, incLines.length);
+  for (let i = 0; i < maxLen; i++) {
+    const c = curLines[i];
+    const n = incLines[i];
+    if (c !== undefined && n !== undefined) {
+      merged.push(c);
+      if (c !== n && !curLines.includes(n)) {
+        merged.push(n);
+      }
+    } else if (c !== undefined) {
+      merged.push(c);
+    } else if (n !== undefined) {
+      merged.push(n);
+    }
+  }
+  return merged.join('\n');
+}
+
+// ---------- Local .hub/ Persistence Helpers ----------
+
+function getHubDir(rootDir: string): string {
+  return resolveWorkspacePath(rootDir, '.hub', true);
+}
+
+function hubFile(rootDir: string, filename: string): string {
+  return resolveWorkspacePath(rootDir, '.hub/' + filename, true);
+}
+
+function readJsonSafe<T>(filePath: string, fallback: T): T {
+  try {
+    const stat = fs.lstatSync(filePath, { throwIfNoEntry: false });
+    if (!stat?.isFile() || stat.size > 16 * 1024 * 1024) return fallback;
+    return JSON.parse(fs.readFileSync(filePath, 'utf8')) as T;
+  } catch {
+    return fallback;
+  }
+}
+
+function readLocalLogTail(filename: string, maxLines: number): string[] {
+  if (!fs.lstatSync(filename, { throwIfNoEntry: false })?.isFile()) return [];
+  const descriptor = fs.openSync(filename, fs.constants.O_RDONLY | fs.constants.O_NONBLOCK);
+  try {
+    const stat = fs.fstatSync(descriptor);
+    if (!stat.isFile()) return [];
+    const start = Math.max(0, stat.size - 65536);
+    const offset = Math.max(0, start - 1);
+    const buffer = Buffer.alloc(stat.size - offset);
+    const bytesRead = fs.readSync(descriptor, buffer, 0, buffer.length, offset);
+    const lines = buffer.toString('utf8', start ? 1 : 0, bytesRead).split('\n');
+    if (start && buffer[0] !== 10) lines.shift();
+    return lines.filter(Boolean).slice(-maxLines);
+  } finally {
+    fs.closeSync(descriptor);
+  }
+}
+
+function readEditorText(filename: string): string | undefined {
+  const descriptor = fs.openSync(filename, fs.constants.O_RDONLY | fs.constants.O_NONBLOCK);
+  try {
+    const stat = fs.fstatSync(descriptor);
+    if (!stat.isFile() || stat.size > MAX_EDITOR_BYTES) return undefined;
+    const buffer = Buffer.alloc(MAX_EDITOR_BYTES + 1);
+    const read = fs.readSync(descriptor, buffer, 0, buffer.length, 0);
+    return read <= MAX_EDITOR_BYTES ? buffer.toString('utf8', 0, read) : undefined;
+  } finally {
+    fs.closeSync(descriptor);
+  }
+}
+
+function writeJsonSafe(filePath: string, data: unknown) {
+  fs.mkdirSync(path.dirname(filePath), { recursive: true });
+  const temporary = filePath + '.' + crypto.randomBytes(8).toString('hex') + '.tmp';
+  try {
+    fs.writeFileSync(temporary, JSON.stringify(data, null, 2), { encoding: 'utf8', flag: 'wx', mode: 0o600 });
+    fs.renameSync(temporary, filePath);
+  } finally {
+    fs.rmSync(temporary, { force: true });
+  }
+}
+
+function appendActivityLocal(session: SessionContext, actor: string, action: string, target: string, targetPanel: PanelId, targetId?: string) {
+  const event: ActivityEvent = {
+    id: `act-${Date.now()}-${crypto.randomBytes(2).toString('hex')}`,
+    actor,
+    action,
+    target,
+    targetPanel,
+    targetId,
+    timestamp: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }),
+  };
+  session.state.activities.unshift(event);
+  if (session.state.activities.length > 40) {
+    session.state.activities = session.state.activities.slice(0, 40);
+  }
+  if (session.mode === 'local') {
+    const hub = getHubDir(session.state.connection.worktreePath);
+    fs.mkdirSync(hub, { recursive: true });
+    fs.appendFileSync(hubFile(session.state.connection.worktreePath, 'activity.jsonl'), JSON.stringify(event) + '\n', 'utf8');
+  }
+}
+
+function updatePresenceFileLocal(rootDir: string, user: string, panel: PanelId, target: string) {
+  const hub = getHubDir(rootDir);
+  fs.mkdirSync(hub, { recursive: true });
+  const safeUser = user;
+  const entry: TeamMember = {
+    id: safeUser.toLowerCase(),
+    name: user,
+    role: 'Cluster Researcher',
+    worktree: rootDir,
+    updatedAtMs: Date.now(),
+    currentPanel: panel,
+    viewingTarget: target,
+  };
+  writeJsonSafe(hubFile(rootDir, 'presence_' + safeUser + '.json'), entry);
+}
+
+function loadLocalPresence(rootDir: string): TeamMember[] {
+  const hub = getHubDir(rootDir);
+  fs.mkdirSync(hub, { recursive: true });
+  const team: TeamMember[] = [];
+  for (const name of fs.readdirSync(hub)) {
+    if (name.startsWith('presence_') && name.endsWith('.json')) {
+      const m = readJsonSafe<TeamMember | null>(path.join(hub, name), null);
+      if (m) team.push(m);
+    }
+  }
+  return team;
+}
+
+function loadLocalHubState(rootDir: string): {
+  team: TeamMember[];
+  activities: ActivityEvent[];
+  presets: JobPreset[];
+  snapshots: CodeSnapshot[];
+  runs: ExperimentRun[];
+  notesByPath: Record<string, FileNote[]>;
+} {
+  const hub = getHubDir(rootDir);
+  const team = loadLocalPresence(rootDir);
+
+  const activities: ActivityEvent[] = [];
+  const actFile = hubFile(rootDir, 'activity.jsonl');
+  for (const line of readLocalLogTail(actFile, 40).reverse()) {
+    try {
+      activities.push(JSON.parse(line) as ActivityEvent);
+    } catch {}
+  }
+
+  const defaultPresets: JobPreset[] = [
+    {
+      id: 'preset-default-1',
+      name: '1 GPU · 4h Standard',
+      script: 'train.py',
+      partition: 'gpu-a100',
+      gpus: 1,
+      gpuType: 'A100-80GB',
+      memoryGb: 64,
+      timeLimit: '04:00:00',
+    },
+  ];
+  const presets = readJsonSafe<JobPreset[]>(path.join(hub, 'presets.json'), defaultPresets);
+  const snapshots = readJsonSafe<CodeSnapshot[]>(path.join(hub, 'snapshots.json'), []);
+  const legacyRuns = readJsonSafe<ExperimentRun[]>(path.join(hub, 'runs.json'), []);
+  const runDirectory = hubFile(rootDir, 'runs');
+  const runs: ExperimentRun[] = [];
+  if (fs.existsSync(runDirectory)) {
+    for (const file of fs.readdirSync(runDirectory).sort().reverse()) {
+      if (!/^run-[\w-]+\.json$/.test(file)) continue;
+      const run = readJsonSafe<ExperimentRun | null>(path.join(runDirectory, file), null);
+      if (run && run.id + '.json' === file) runs.push(run);
+    }
+  }
+  const seen = new Set(runs.map((run) => run.id));
+  for (const run of legacyRuns) {
+    if (!seen.has(run.id)) {
+      runs.push(run);
+      seen.add(run.id);
+    }
+  }
+  const notesByPath = readJsonSafe<Record<string, FileNote[]>>(path.join(hub, 'notes.json'), {});
+  const bestDoc = readJsonSafe<{ runId: string | null }>(path.join(hub, 'best_run.json'), { runId: null });
+
+  for (const r of runs) {
+    r.isBest = bestDoc.runId === r.id;
+    if (r.status === 'RUNNING') {
+      const active = localJobsByWorkspace.get(rootDir)?.get(r.jobId);
+      if (active?.job.mlflowRunId !== r.id || active.job.user !== r.user) {
+        r.status = 'UNKNOWN';
+        r.statusDetail = 'No active local process is tracked for this run. The previous server may have shut down.';
+      }
+    }
+    if (!/^[\w-]+$/.test(r.id)) continue;
+    r.notes = loadLocalRunNotes(rootDir, r);
+    const metricLinesFile = hubFile(rootDir, 'metrics/' + r.id + '.jsonl');
+    if (fs.lstatSync(metricLinesFile, { throwIfNoEntry: false })?.isFile()) {
+      const pts: MetricPoint[] = [];
+      for (const l of readLocalLogTail(metricLinesFile, 60)) {
+        try {
+          pts.push(JSON.parse(l) as MetricPoint);
+        } catch {}
+      }
+      if (pts.length > 0) {
+        r.series = pts;
+        const last = pts[pts.length - 1];
+        r.metrics.trainLoss = last.trainLoss;
+        r.metrics.valLoss = last.valLoss;
+        r.metrics.perplexity = +Math.exp(last.valLoss).toFixed(2);
+        r.metrics.tokensPerSec = last.throughput;
+      }
+    }
+  }
+
+  return { team, activities, presets, snapshots, runs, notesByPath };
+}
+
+function loadLocalRunNotes(rootDir: string, run: ExperimentRun): FileNote[] {
+  const directory = hubFile(rootDir, 'run-notes/' + run.id);
+  const notes = [...run.notes];
+  if (!fs.existsSync(directory)) return notes;
+  for (const file of fs.readdirSync(directory).sort()) {
+    if (!/^note-[\w-]+\.json$/.test(file)) continue;
+    const note = readJsonSafe<FileNote | null>(path.join(directory, file), null);
+    if (note && note.id + '.json' === file && !notes.some((item) => item.id === note.id)) notes.unshift(note);
+  }
+  return notes;
+}
+
+function persistLocalRun(rootDir: string, run: ExperimentRun) {
+  const { isBest: _isBest, notes: _notes, series: _series, ...record } = run;
+  writeJsonSafe(hubFile(rootDir, 'runs/' + run.id + '.json'), { ...record, isBest: false, notes: [], series: [] });
+}
+
+// ---------- Local Git & Filesystem Helpers ----------
+
+async function runExec(cmd: string, args: string[], cwd: string): Promise<{ ok: boolean; stdout: string; stderr: string }> {
+  try {
+    const { stdout, stderr } = await execFileAsync(cmd, args, { cwd, timeout: 12000, maxBuffer: 4 * 1024 * 1024 });
+    return { ok: true, stdout: stdout.trim(), stderr: stderr.trim() };
+  } catch (err: unknown) {
+    const e = err as { stdout?: string; stderr?: string; message?: string };
+    return {
+      ok: false,
+      stdout: (e.stdout || '').trim(),
+      stderr: (e.stderr || e.message || 'Command failed').trim(),
+    };
+  }
+}
+
+function listLocalFolder(rootDir: string, relDir = '.'): FolderEntry[] {
+  const target = resolveSafeWorkspacePath(rootDir, relDir);
+  if (!fs.existsSync(target)) return [];
+  const dirents = fs.readdirSync(target, { withFileTypes: true });
+  const entries: FolderEntry[] = [];
+  for (const d of dirents) {
+    if (IGNORED_DIRS.has(d.name) || d.isSymbolicLink()) continue;
+    const full = path.join(target, d.name);
+    try {
+      const stat = fs.lstatSync(full);
+      entries.push({
+        name: d.name,
+        path: path.relative(rootDir, full).replace(/\\/g, '/'),
+        isDir: d.isDirectory(),
+        mtimeMs: Math.round(stat.mtimeMs),
+        sizeBytes: stat.size,
+      });
+    } catch {}
+  }
+  entries.sort((a, b) => {
+    if (a.isDir !== b.isDir) return a.isDir ? -1 : 1;
+    return a.name.localeCompare(b.name);
+  });
+  return entries;
+}
+
+async function readLocalWorkspaceFile(
+  rootDir: string,
+  relPath: string,
+  user: string,
+  notesByPath = readJsonSafe<Record<string, FileNote[]>>(hubFile(rootDir, 'notes.json'), {})
+): Promise<WorkspaceFile> {
+  const target = resolveSafeWorkspacePath(rootDir, relPath);
+  const stat = fs.statSync(target);
+  const content = readEditorText(target);
+  if (content === undefined) throw new Error('Only regular files up to 2 MB can be opened in the editor');
+  const [headRes, oursRes, theirsRes] = await Promise.all([
+    runExec('git', ['show', 'HEAD:' + relPath], rootDir),
+    runExec('git', ['show', ':2:' + relPath], rootDir),
+    runExec('git', ['show', ':3:' + relPath], rootDir),
+  ]);
+  const hasConflict = oursRes.ok && theirsRes.ok;
+
+  return {
+    path: relPath,
+    name: path.basename(relPath),
+    language: detectLanguage(relPath),
+    content: hasConflict ? oursRes.stdout : content,
+    headContent: headRes.ok ? headRes.stdout : content,
+    lastModified: new Date(stat.mtimeMs).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }),
+    modifiedBy: user,
+    modifiedAtMs: Math.round(stat.mtimeMs),
+    sizeBytes: stat.size,
+    hasConflict,
+    incomingContent: hasConflict ? theirsRes.stdout : undefined,
+    incomingAuthor: hasConflict ? 'upstream' : undefined,
+    notes: notesByPath[relPath] || [],
+  };
+}
+
+async function getLocalChangedPaths(rootDir: string) {
+  const dirtyPaths: string[] = [];
+  const conflictPaths: string[] = [];
+  const changes = await readGitChanges(rootDir).catch(() => []);
+  for (const change of changes) {
+    if (isProtectedGitPath(change.path)) continue;
+    if (change.status.includes('U') || change.status === 'AA' || change.status === 'DD') conflictPaths.push(change.path);
+    else dirtyPaths.push(change.path);
+  }
+  return { dirtyPaths, conflictPaths };
+}
+
+async function getLocalGitOverview(rootDir: string): Promise<{
+  currentBranch: string;
+  branches: string[];
+  dirtyPaths: string[];
+  conflictPaths: string[];
+  commits: GitCommit[];
+  incomingUpdate: IncomingUpdate | null;
+}> {
+  const [brRes, brListRes, { dirtyPaths, conflictPaths }, logRes, upstreamRes] = await Promise.all([
+    runExec('git', ['rev-parse', '--abbrev-ref', 'HEAD'], rootDir),
+    runExec('git', ['branch', '--format=%(refname:short)'], rootDir),
+    getLocalChangedPaths(rootDir),
+    runExec('git', ['log', '-n', '15', '--pretty=format:%H|%h|%an|%s|%cr'], rootDir),
+    runExec('git', ['rev-list', '--left-right', '--count', 'HEAD...@{u}'], rootDir),
+  ]);
+  const currentBranch = brRes.ok && brRes.stdout ? brRes.stdout : 'main';
+  const branches = brListRes.ok && brListRes.stdout ? brListRes.stdout.split('\n').filter(Boolean) : [currentBranch];
+  const commits: GitCommit[] = [];
+  if (logRes.ok && logRes.stdout) {
+    for (const line of logRes.stdout.split('\n')) {
+      const [hash, shortHash, author, message, timestamp] = line.split('|');
+      if (hash && shortHash) {
+        commits.push({
+          hash,
+          shortHash,
+          author: author || 'unknown',
+          message: message || '',
+          timestamp: timestamp || '',
+          branch: currentBranch,
+        });
+      }
+    }
+  }
+
+  let incomingUpdate: IncomingUpdate | null = null;
+  if (upstreamRes.ok && upstreamRes.stdout) {
+    const parts = upstreamRes.stdout.split(/\s+/);
+    const behind = Number(parts[1]) || 0;
+    if (behind > 0) {
+      const incLog = await runExec('git', ['log', `HEAD..@{u}`, '-n', '5', '--pretty=format:%H|%h|%an|%s|%cr'], rootDir);
+      const incCommits: GitCommit[] = [];
+      for (const l of incLog.stdout.split('\n').filter(Boolean)) {
+        const [hash, shortHash, author, message, timestamp] = l.split('|');
+        incCommits.push({ hash, shortHash, author, message, timestamp, branch: currentBranch });
+      }
+      if (incCommits.length > 0) {
+        incomingUpdate = {
+          branch: currentBranch,
+          author: incCommits[0].author,
+          commitsCount: behind,
+          summary: `${incCommits[0].author} pushed ${behind} commit(s) to origin/${currentBranch}.`,
+          commits: incCommits,
+        };
+      }
+    }
+  }
+
+  return { currentBranch, branches, dirtyPaths, conflictPaths, commits, incomingUpdate };
+}
+
+async function queryLocalSlurmAndGpus(): Promise<{
+  slurmAvailable: boolean;
+  slurmVersion: string;
+  jobs: SlurmJob[];
+  gpus: GpuDevice[];
+}> {
+  const sqVer = await runExec('squeue', ['--version'], process.cwd());
+  let jobs: SlurmJob[] = [];
+  if (sqVer.ok) {
+    const sq = await runExec('squeue', ['-h', '-o', '%i|%j|%u|%T|%M|%l|%D|%R|%P|%S'], process.cwd());
+    if (sq.ok && sq.stdout) {
+      jobs = sq.stdout
+        .split('\n')
+        .filter(Boolean)
+        .map((line) => {
+          const p = line.split('|');
+          return {
+            id: p[0] || '',
+            name: p[1] || 'job',
+            user: p[2] || '',
+            script: 'train.py',
+            partition: p[8] || 'gpu',
+            gpus: 1,
+            gpuType: 'GPU',
+            memoryGb: 64,
+            timeLimit: p[5] || '04:00:00',
+            state: (['RUNNING', 'PENDING', 'COMPLETED', 'FAILED', 'CANCELLED'].includes(p[3]) ? p[3] : 'PENDING') as SlurmJob['state'],
+            node: p[7] || '—',
+            runtime: p[4] || '00:00:00',
+            runtimeSeconds: 0,
+            estimatedStart: p[9] || '—',
+            submittedAt: 'SLURM',
+            snapshotId: 'live-slurm',
+            mlflowRunId: '',
+            runnerType: 'slurm',
+            progress: null,
+            logs: [],
+            slurmScript: '# Managed by cluster SLURM scheduler',
+          };
+        });
+    }
+  }
+
+  let gpus: GpuDevice[] = [];
+  const smi = await runExec(
+    'nvidia-smi',
+    ['--query-gpu=index,name,utilization.gpu,memory.used,memory.total,temperature.gpu,power.draw,power.limit', '--format=csv,noheader,nounits'],
+    process.cwd()
+  );
+  if (smi.ok && smi.stdout) {
+    gpus = smi.stdout
+      .split('\n')
+      .filter(Boolean)
+      .map((line) => {
+        const c = line.split(',').map((s) => s.trim());
+        return {
+          node: 'localhost',
+          partition: 'local-gpu',
+          index: Number(c[0]) || 0,
+          model: c[1] || 'NVIDIA GPU',
+          utilizationPct: Number(c[2]) || 0,
+          memoryUsedGb: +(Number(c[3]) / 1024).toFixed(1),
+          memoryTotalGb: +(Number(c[4]) / 1024).toFixed(1),
+          tempC: Math.round(Number(c[5]) || 0),
+          powerW: Math.round(Number(c[6]) || 0),
+          maxPowerW: Math.round(Number(c[7]) || 300),
+          allocatedJobId: null,
+          allocatedUser: null,
+        };
+      });
+  }
+
+  return {
+    slurmAvailable: sqVer.ok,
+    slurmVersion: sqVer.ok ? sqVer.stdout : 'Local Python Runner (no SLURM)',
+    jobs,
+    gpus,
+  };
+}
+
+async function initWorkspaceIfEmpty(rootDir: string, user: string) {
+  fs.mkdirSync(rootDir, { recursive: true });
+  const existing = fs.readdirSync(rootDir).filter((n) => !n.startsWith('.'));
+  if (existing.length === 0) {
+    fs.mkdirSync(path.join(rootDir, 'configs'), { recursive: true });
+    fs.writeFileSync(
+      path.join(rootDir, 'train.py'),
+      `import time\n\ndef main():\n    epochs = 5\n    for epoch in range(1, epochs + 1):\n        train_loss = round(2.4 / (epoch * 0.7 + 0.5), 4)\n        val_loss = round(train_loss + 0.08, 4)\n        print(f"Epoch {epoch}/{epochs} | train_loss={train_loss} | val_loss={val_loss} | 12000 tok/s", flush=True)\n        time.sleep(0.4)\n\nif __name__ == "__main__":\n    main()\n`,
+      'utf8'
+    );
+    fs.writeFileSync(
+      path.join(rootDir, 'configs', 'model.yaml'),
+      `model:\n  name: transformer-small\n  hidden_size: 768\n  num_layers: 12\ntraining:\n  batch_size: 16\n  learning_rate: 0.0002\n  epochs: 5\n`,
+      'utf8'
+    );
+  }
+
+  if (!fs.existsSync(path.join(rootDir, '.git'))) {
+    const initialized = await runExec('git', ['init', '-b', 'main'], rootDir);
+    if (!initialized.ok) throw new Error(initialized.stderr || 'Git initialization failed');
+    const excludes = path.join(rootDir, '.git', 'info', 'exclude');
+    fs.mkdirSync(path.dirname(excludes), { recursive: true });
+    fs.appendFileSync(excludes, '\n# GridHelm workspace files\n.hub/\n.mlflow/\n.ssh/\n.aws/\n.venv/\n.env\n.env.*\n!.env.example\n*.key\n*.pem\n*.p12\n*.pfx\n', 'utf8');
+    await runExec('git', ['config', 'user.name', user], rootDir);
+    await runExec('git', ['config', 'user.email', `${user}@gridhelm.local`], rootDir);
+    if (!existing.length) await commitReviewedPaths(rootDir, 'Initial workspace commit', ['train.py', 'configs/model.yaml']);
+  }
+}
+
+async function refreshLocalState(session: SessionContext) {
+  const rootDir = session.state.connection.worktreePath;
+  const started = Date.now();
+  const entries = listLocalFolder(rootDir, session.currentDir);
+  const [git, sys] = await Promise.all([getLocalGitOverview(rootDir), queryLocalSlurmAndGpus()]);
+  const hub = loadLocalHubState(rootDir);
+
+  session.state.entries = entries;
+  session.state.currentBranch = git.currentBranch;
+  session.state.branches = git.branches;
+  session.state.dirtyPaths = git.dirtyPaths;
+  session.state.conflictPaths = git.conflictPaths;
+  session.state.commits = git.commits;
+  session.state.incomingUpdate = git.incomingUpdate;
+  session.state.team = hub.team;
+  session.state.activities = hub.activities;
+  session.state.presets = hub.presets;
+  session.state.snapshots = hub.snapshots;
+  session.state.runs = hub.runs;
+  session.state.gpus = sys.gpus;
+  session.state.connection.slurmAvailable = sys.slurmAvailable;
+  session.state.connection.slurmVersion = sys.slurmVersion;
+
+  const localJobs = new Map(localJobsFor(session).map(({ job }) => [job.id, job]));
+  for (const job of session.state.jobs) {
+    if (job.runnerType === 'local-process' && !localJobs.has(job.id)) localJobs.set(job.id, job);
+  }
+  session.state.jobs = [...localJobs.values(), ...(sys.slurmAvailable ? sys.jobs : [])];
+
+  if (!session.selectedFilePath) {
+    const firstFile = entries.find((e) => !e.isDir);
+    if (firstFile) session.selectedFilePath = firstFile.path;
+  }
+  const selectedFilePath = session.selectedFilePath;
+  const selectionVersion = session.fileSelectionVersion;
+  if (selectedFilePath) {
+    const file = await readLocalWorkspaceFile(rootDir, selectedFilePath, session.state.connection.user, hub.notesByPath)
+      .catch(() => null);
+    if (session.selectedFilePath === selectedFilePath && session.fileSelectionVersion === selectionVersion) {
+      session.state.activeFile = file;
+    }
+  }
+
+  session.state.connection.lastSyncMs = Math.max(1, Date.now() - started);
+  session.state.connection.agentRamMb = +(process.memoryUsage().rss / (1024 * 1024)).toFixed(1);
+}
+
+async function refreshSshState(session: SessionContext) {
+  if (!session.sshProcess || session.sshProcess.killed) return;
+  const started = Date.now();
+  const directory = session.currentDir;
+  const [lsRes, gitRes, hubRes] = await Promise.all([
+    callAgent(session, 'ls', { path: directory }),
+    callAgent(session, 'git_overview'),
+    callAgent(session, 'hub_state'),
+  ]);
+
+  if (session.currentDir === directory && Array.isArray(lsRes.entries)) {
+    session.state.entries = lsRes.entries as FolderEntry[];
+    if (!session.selectedFilePath) {
+      const first = session.state.entries.find((e) => !e.isDir);
+      if (first) session.selectedFilePath = first.path;
+    }
+  }
+
+  if (typeof gitRes.currentBranch === 'string') session.state.currentBranch = gitRes.currentBranch;
+  if (Array.isArray(gitRes.branches)) session.state.branches = gitRes.branches as string[];
+  if (Array.isArray(gitRes.dirtyPaths)) session.state.dirtyPaths = gitRes.dirtyPaths as string[];
+  if (Array.isArray(gitRes.conflictPaths)) session.state.conflictPaths = gitRes.conflictPaths as string[];
+  if (Array.isArray(gitRes.commits)) session.state.commits = gitRes.commits as GitCommit[];
+
+  session.state.connection.lastSyncMs = Math.max(1, Date.now() - started);
+
+  if (Array.isArray(hubRes.team)) {
+    session.state.team = hubRes.team as TeamMember[];
+  }
+  if (Array.isArray(hubRes.activities)) {
+    session.state.activities = hubRes.activities as ActivityEvent[];
+  }
+
+  await refreshSshSelectedFile(session).catch(() => {});
+}
+
+async function refreshSshSelectedFile(session: SessionContext) {
+  const filename = session.selectedFilePath;
+  const selection = session.fileSelectionVersion;
+  if (!filename) return;
+  const f = await callAgent(session, 'read_file', { path: filename });
+  if (session.selectedFilePath !== filename || session.fileSelectionVersion !== selection) return;
+  session.state.activeFile = {
+    path: filename,
+    name: path.posix.basename(filename),
+    language: detectLanguage(filename),
+    content: String(f.content || ''),
+    headContent: String(f.headContent ?? f.content ?? ''),
+    lastModified: new Date(Number(f.mtimeMs) || Date.now()).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }),
+    modifiedBy: session.state.connection.user,
+    modifiedAtMs: Number(f.mtimeMs) || Date.now(),
+    sizeBytes: Number(f.sizeBytes) || 0,
+    hasConflict: Boolean(f.hasConflict),
+    incomingContent: typeof f.incomingContent === 'string' ? f.incomingContent : undefined,
+    incomingAuthor: f.hasConflict ? 'upstream' : undefined,
+    notes: session.state.activeFile?.path === filename ? session.state.activeFile.notes : [],
+  };
+}
+
+async function refreshSshQueue(session: SessionContext) {
+  const process = session.sshProcess;
+  const sequence = (session.queueRefreshSequence ?? 0) + 1;
+  session.queueRefreshSequence = sequence;
+  const isCurrent = () => session.sshProcess === process && session.queueRefreshSequence === sequence;
+  const [sqRes, smiRes] = await Promise.all([
+    callAgent(session, 'squeue').catch(() => null),
+    callAgent(session, 'nvidia_smi').catch(() => ({ gpus: [] })),
+  ]);
+  if (!isCurrent()) return;
+  const queueObservedAt = Date.now();
+  if (!sqRes?.available || !Array.isArray(sqRes.jobs)) {
+    session.state.connection.slurmQueue = observeSlurmQueue(session.state.connection.slurmQueue, false, queueObservedAt);
+  } else {
+    session.state.connection.slurmAvailable = Boolean(sqRes.available);
+    const liveJobs = sqRes.jobs as Array<Record<string, string>>;
+    const previous = new Map(session.state.jobs.map((job) => [job.id, job]));
+    const jobs: SlurmJob[] = liveJobs.map((j) => ({
+      id: String(j.id || ''),
+      name: String(j.name || 'job'),
+      user: String(j.user || session.state.connection.user),
+      script: 'train.py',
+      partition: String(j.partition || 'gpu'),
+      gpus: 1,
+      gpuType: 'GPU',
+      memoryGb: 64,
+      timeLimit: String(j.timeLimit || '04:00:00'),
+      state: schedulerState(String(j.state)),
+      node: String(j.node || '—'),
+      runtime: String(j.runtime || '00:00:00'),
+      runtimeSeconds: 0,
+      estimatedStart: String(j.estimatedStart || '—'),
+      submittedAt: 'SLURM',
+      snapshotId: 'live-cluster',
+      mlflowRunId: '',
+      runnerType: 'slurm',
+      progress: null,
+      logs: sameSlurmRecord(j.recordKey, previous.get(j.id)?.recordKey) ? previous.get(j.id)?.logs ?? [] : [],
+      recordKey: j.recordKey || undefined,
+      slurmScript: '# Managed by cluster SLURM scheduler',
+    }));
+    const annotationRevision = session.annotationRevision;
+    const history = await callAgent(session, 'job_history', {
+      activeIds: jobs.map((job) => job.id),
+      liveKeys: Object.fromEntries(jobs.map((job) => [job.id, job.recordKey ?? ''])),
+    }).catch(() => null);
+    if (!isCurrent()) return;
+    session.state.connection.slurmQueue = observeSlurmQueue(session.state.connection.slurmQueue, true, queueObservedAt);
+    const annotationsCurrent = session.annotationRevision === annotationRevision;
+    const records = Array.isArray(history?.records) ? history.records as ClusterJobRecord[] : [];
+    const liveById = new Map(jobs.map((job) => [job.id, job]));
+    if (!history) {
+      for (const old of previous.values()) {
+        const live = liveById.get(old.id);
+        const known = { ...old, state: reconcileSlurmState(live?.state, undefined, old.state) };
+        if (live && old.snapshotId !== 'live-cluster' && sameSlurmRecord(live.recordKey, old.recordKey)) {
+          Object.assign(live, known, { runtime: live.runtime, node: live.node });
+        }
+        else if (!live) jobs.push(known);
+      }
+      session.state.jobs = jobs;
+      session.state.runs = session.state.runs.filter((run) => {
+        const live = liveById.get(run.jobId);
+        return !live || sameSlurmRecord(live.recordKey, previous.get(run.jobId)?.recordKey);
+      });
+      return;
+    }
+    const matchingRecords = records.filter((record) => {
+      const live = liveById.get(record.id);
+      return !live || sameSlurmRecord(live.recordKey, record.recordKey);
+    });
+    for (const record of matchingRecords) {
+      const live = liveById.get(record.id);
+      const before = previous.get(record.id);
+      const sameRecord = sameSlurmRecord(before?.recordKey, record.recordKey) ||
+        (!live && !before?.recordKey && !record.recordKey && before?.snapshotId === record.snapshotId);
+      const old = sameRecord ? before : undefined;
+      const state = reconcileSlurmState(live?.state, record.state, old?.state);
+      const runtime = live?.runtime ?? record.runtime ?? old?.runtime ?? '00:00:00';
+      const job: SlurmJob = {
+        id: record.id, name: record.name, user: record.user, partition: record.partition, submittedAt: record.submittedAt,
+        script: record.shared ? '' : record.script ?? '',
+        gpus: record.gpus ?? live?.gpus ?? 0,
+        gpuType: record.gpuType ?? live?.gpuType ?? '—',
+        memoryGb: record.memoryGb ?? live?.memoryGb ?? 0,
+        timeLimit: record.timeLimit ?? live?.timeLimit ?? '—',
+        snapshotId: record.shared ? 'live-cluster' : record.snapshotId ?? 'live-cluster',
+        slurmScript: record.shared ? '' : record.slurmScript ?? '',
+        retryable: !record.shared && record.executionVersion === 2 && Boolean(record.recordKey),
+        recordKey: record.recordKey,
+        state, runtime, runnerType: 'slurm', runtimeSeconds: 0, node: live?.node ?? '—',
+        estimatedStart: live?.estimatedStart ?? '—', mlflowRunId: '', progress: null,
+        logs: record.shared ? [] : old?.logs ?? [],
+        failureReason: state === 'FAILED' ? record.state ?? old?.failureReason : undefined,
+      };
+      if (live) Object.assign(live, job);
+      else jobs.push(job);
+    }
+    session.state.jobs = jobs;
+    const owned = matchingRecords.filter((record) => !record.shared && record.snapshot?.id && record.snapshotId);
+    session.state.snapshots = [...new Map(owned.map((record) => [record.snapshotId, record.snapshot!])).values()];
+    const previousRuns = new Map(session.state.runs.map((run) => [run.id, run]));
+    session.state.runs = owned.map((record) => {
+      const id = 'slurm-' + record.id;
+      const job = jobs.find((entry) => entry.id === record.id);
+      const oldJob = previous.get(record.id);
+      const previousRun = sameSlurmRecord(oldJob?.recordKey, record.recordKey) ||
+        (!oldJob?.recordKey && !record.recordKey && oldJob?.snapshotId === record.snapshotId) ? previousRuns.get(id) : undefined;
+      const status = job?.state === 'COMPLETED' ? 'FINISHED'
+        : job?.state === 'FAILED' || job?.state === 'CANCELLED' ? 'FAILED' : job?.state ?? 'UNKNOWN';
+      return {
+        id, name: record.name, jobId: record.id, snapshotId: record.snapshotId!, recordKey: record.recordKey, user: record.user,
+        status, startedAt: record.submittedAt, duration: job?.runtime || '00:00:00',
+        isBest: ((annotationsCurrent || !previousRun) ? record.isBest : previousRun.isBest) ?? false,
+        notes: ((annotationsCurrent || !previousRun) ? record.notes : previousRun.notes) ?? [],
+        params: { script: record.script ?? '', partition: record.partition, gpus: record.gpus ?? 0, mem_gb: record.memoryGb ?? 0 },
+        metrics: previousRun?.metrics ?? { valLoss: 0, trainLoss: 0, perplexity: 0, tokensPerSec: 0 },
+        series: previousRun?.series ?? [], artifacts: previousRun?.artifacts ?? [],
+      };
+    });
+  }
+
+  if (Array.isArray(smiRes.gpus)) {
+    session.state.gpus = (smiRes.gpus as Array<Record<string, unknown>>).map((g) => ({
+      node: session.state.connection.host,
+      partition: 'cluster-gpu',
+      index: Number(g.index) || 0,
+      model: String(g.model || 'GPU'),
+      utilizationPct: Number(g.utilizationPct) || 0,
+      memoryUsedGb: Number(g.memoryUsedGb) || 0,
+      memoryTotalGb: Number(g.memoryTotalGb) || 80,
+      tempC: Number(g.tempC) || 0,
+      powerW: Number(g.powerW) || 0,
+      maxPowerW: Number(g.maxPowerW) || 400,
+      allocatedJobId: null,
+      allocatedUser: null,
+    }));
+  }
+
+}
+
+async function refreshSshLog(session: SessionContext, jobId = session.focusedJobId) {
+  const before = session.state.jobs.find((entry) => entry.id === jobId);
+  const snapshotId = before?.snapshotId;
+  if (!jobId || !snapshotId || snapshotId === 'live-cluster') return;
+  const cursors = session.sshLogCursors ??= new Map();
+  const cursorKey = before?.recordKey ?? jobId + ':' + snapshotId;
+  const result = await callAgent(session, 'tail_log', { jobId, recordKey: before?.recordKey, cursor: cursors.get(cursorKey) });
+  const job = session.state.jobs.find((entry) => entry.id === jobId && entry.snapshotId === snapshotId && entry.recordKey === before?.recordKey);
+  if (!job || !Array.isArray(result.lines)) return;
+  job.logs = result.lines as string[];
+  const cursor = result.cursor as SshLogCursor | null | undefined;
+  if (cursor && typeof cursor.file === 'string' && Number.isSafeInteger(cursor.offset)) cursors.set(cursorKey, cursor);
+  const run = session.state.runs.find((entry) => entry.jobId === jobId);
+  if (!run) return;
+  if (Array.isArray(result.appendedLines)) {
+    for (const line of result.appendedLines) if (typeof line === 'string') parseMetricsFromLogLine(line, run);
+  }
+  run.artifacts = job.logs.length ? [{
+    name: 'slurm-' + job.id + '.out', type: 'log', size: 'Tail preview', preview: job.logs.slice(-25).join('\n'),
+  }] : [];
+}
+
+function connectSsh(session: SessionContext): Promise<void> {
+  if (session.connectionPending) return session.connectionPending;
+  if (session.sshProcess && session.state.connection.sshConnected) return Promise.resolve();
+  session.connectionPending = (async () => {
+    if (!session.sshArgs) throw new Error('SSH connection settings are unavailable');
+    const child = spawn('ssh', session.sshArgs, { shell: false });
+    session.sshProcess = child;
+    let stderr = '';
+    const disconnected = (message: string) => {
+      if (session.sshProcess !== child) return;
+      closeSshProcesses(session);
+      session.state.connection.sshConnected = false;
+      session.state.connection.slurmQueue = observeSlurmQueue(session.state.connection.slurmQueue, false, Date.now());
+      session.state.connection.sshError = message;
+      broadcastState(session);
+    };
+    child.on('error', (error) => disconnected(error.message));
+    child.stdin.on('error', (error) => disconnected(error.message));
+    child.on('exit', (code) => disconnected(stderr.trim() || 'SSH exited with code ' + code));
+    child.stderr.setEncoding('utf8').on('data', (chunk: string) => {
+      stderr = (stderr + chunk).slice(-8192);
+    });
+    child.stdout.setEncoding('utf8').on('data', (chunk: string) => {
+      if (session.sshProcess !== child) return;
+      session.sshBuffer += chunk;
+      if (session.sshBuffer.length > 16 * 1024 * 1024) {
+        disconnected('SSH agent response exceeded the size limit');
+        return;
+      }
+      const lines = session.sshBuffer.split('\n');
+      session.sshBuffer = lines.pop() ?? '';
+      for (const line of lines) {
+        try {
+          const response = JSON.parse(line);
+          const pending = session.pendingRpc.get(response.id);
+          if (!pending) continue;
+          clearTimeout(pending.timer);
+          session.pendingRpc.delete(response.id);
+          if (response.error) pending.reject(new Error(response.error));
+          else pending.resolve(response.result);
+        } catch {}
+      }
+    });
+    try {
+      const ping = await callAgent(session, 'ping');
+      if (ping.protocolVersion !== 3) {
+        throw new Error('GridHelm needs the current cluster agent. Download it and replace ~/bin/cluster_agent.py.');
+      }
+      session.state.connection.agentPid = Number(ping.pid) || 0;
+      session.state.connection.agentRamMb = Number(ping.ramMb) || 0;
+      session.state.connection.slurmAvailable = Boolean(ping.slurmAvailable);
+      session.state.connection.slurmVersion = String(ping.slurmVersion || 'slurm');
+      await callAgent(session, 'presence', { user: session.state.connection.user, panel: 'code', target: 'Workspace root' }).catch(() => {});
+      await refreshSshState(session);
+      session.state.connection.sshConnected = true;
+      delete session.state.connection.sshError;
+      session.nextQueueRefresh = 0;
+      session.nextWorkspaceRefresh = Date.now() + 6000;
+    } catch (error) {
+      disconnected(error instanceof Error ? error.message : 'SSH connection failed');
+      throw error;
+    }
+  })().finally(() => { session.connectionPending = undefined; });
+  return session.connectionPending;
+}
+
+async function pollSsh(session: SessionContext) {
+  if (session.sshRefreshPending || !session.sseClients.size) return;
+  session.sshRefreshPending = true;
+  try {
+    const now = Date.now();
+    if (!session.sshProcess) {
+      if (now < (session.nextSshRetry ?? 0)) return;
+      session.nextSshRetry = now + 10000;
+      await connectSsh(session);
+    }
+    if (!session.state.connection.sshConnected) return;
+    const refreshWorkspace = now >= (session.nextWorkspaceRefresh ?? 0);
+    const refreshQueue = now >= (session.nextQueueRefresh ?? 0);
+    await refreshSshLog(session).catch(() => {});
+    if (session.focusedJobId && (refreshWorkspace || refreshQueue)) broadcastState(session);
+    if (refreshWorkspace) {
+      session.nextWorkspaceRefresh = now + 6000;
+      await refreshSshState(session).catch(() => {});
+    }
+    if (refreshQueue) {
+      session.nextQueueRefresh = now + 20000;
+      await refreshSshQueue(session).catch(() => {});
+      for (const run of session.state.runs.slice(0, 4)) {
+        if (run.jobId !== session.focusedJobId) await refreshSshLog(session, run.jobId).catch(() => {});
+      }
+    }
+    broadcastState(session);
+  } catch {
+    // Connection status is updated by connectSsh.
+  } finally {
+    session.sshRefreshPending = false;
+  }
+}
+
+function parseMetricsFromLogLine(line: string, run: ExperimentRun, rootDir?: string) {
+  const trainMatch = line.match(/train_loss\s*[:=]\s*([0-9]+(?:\.[0-9]+)?)/i);
+  const valMatch = line.match(/val_loss\s*[:=]\s*([0-9]+(?:\.[0-9]+)?)/i);
+  const lossMatch = !trainMatch ? line.match(/\bloss\s*[:=]\s*([0-9]+(?:\.[0-9]+)?)/i) : null;
+  const tokMatch = line.match(/([0-9,]+)\s*tok\/s/i);
+  const epochMatch = line.match(/Epoch\s+(\d+)\/(\d+)/i);
+
+  if (trainMatch || valMatch || lossMatch) {
+    const tLoss = trainMatch ? Number(trainMatch[1]) : lossMatch ? Number(lossMatch[1]) : run.metrics.trainLoss;
+    const vLoss = valMatch ? Number(valMatch[1]) : tLoss;
+    const tput = tokMatch ? Number(tokMatch[1].replace(/,/g, '')) : run.metrics.tokensPerSec;
+    const step = epochMatch ? Number(epochMatch[1]) * 100 : (run.series[run.series.length - 1]?.step || 0) + 100;
+    const pt: MetricPoint = {
+      step,
+      trainLoss: tLoss,
+      valLoss: vLoss,
+      lr: 0.0002,
+      throughput: tput,
+    };
+    run.metrics.trainLoss = tLoss;
+    run.metrics.valLoss = vLoss;
+    run.metrics.perplexity = +Math.exp(vLoss).toFixed(2);
+    if (tput > 0) run.metrics.tokensPerSec = tput;
+    run.series.push(pt);
+    if (run.series.length > 60) run.series.shift();
+
+    if (rootDir) {
+      const file = hubFile(rootDir, 'metrics/' + run.id + '.jsonl');
+      fs.mkdirSync(path.dirname(file), { recursive: true });
+      fs.appendFileSync(file, JSON.stringify(pt) + '\n', 'utf8');
+    }
+  }
+}
+
+function createLocalRunDirectory(rootDir: string, snapDir: string): string {
+  const manifest = prepareLocalSnapshot(snapDir);
+  const parent = hubFile(rootDir, 'run-work');
+  fs.mkdirSync(parent, { recursive: true, mode: 0o700 });
+  const runDirectory = fs.mkdtempSync(path.join(parent, 'job-'));
+  try {
+    copyLocalSnapshot(snapDir, runDirectory, manifest);
+  } catch (error) {
+    removeLocalCopy(parent, path.basename(runDirectory));
+    throw error;
+  }
+  return runDirectory;
+}
+
+const LOCAL_COPY_RETENTION_MS = 30 * 24 * 60 * 60 * 1000;
+
+function pruneLocalWorkingCopies(rootDir: string, user: string) {
+  const index = hubFile(rootDir, 'run-retention');
+  const parent = hubFile(rootDir, 'run-work');
+  if (!fs.existsSync(index) || !fs.existsSync(parent)) return;
+  const active = localJobsByWorkspace.get(rootDir);
+  const cutoff = Date.now() - LOCAL_COPY_RETENTION_MS;
+  for (const file of fs.readdirSync(index)) {
+    if (!/^job-[a-zA-Z0-9]{6}\.json$/.test(file)) continue;
+    const metadata = path.join(index, file);
+    try {
+      const marker = readJsonSafe<{ owner: string; runId: string; jobId: string; completedAt: number } | null>(metadata, null);
+      if (!marker || marker.owner !== user || !/^run-[\w-]+$/.test(marker.runId) ||
+          !Number.isFinite(marker.completedAt) || marker.completedAt > cutoff || active?.has(marker.jobId)) continue;
+      const entry = file.slice(0, -5);
+      if ([...(active?.values() ?? [])].some((record) => path.basename(record.runDirectory) === entry)) continue;
+      const runFile = hubFile(rootDir, 'runs/' + marker.runId + '.json');
+      const uid = process.getuid?.();
+      if (uid !== undefined && [metadata, runFile, path.join(parent, entry)].some((filename) => {
+        const stat = fs.lstatSync(filename, { throwIfNoEntry: false });
+        return !stat || stat.uid !== uid || stat.isSymbolicLink() || (stat.mode & 0o022) !== 0;
+      })) continue;
+      const run = readJsonSafe<ExperimentRun | null>(runFile, null);
+      if (!run || run.user !== user || run.jobId !== marker.jobId || !['FINISHED', 'FAILED'].includes(run.status)) continue;
+      if (removeLocalCopy(parent, entry)) fs.rmSync(metadata);
+    } catch {
+      // A concurrently removed or inaccessible working copy does not block submissions.
+    }
+  }
+}
+
+function launchLocalSubprocessJob(session: SessionContext, job: SlurmJob, snapDir: string, runId: string) {
+  const rootDir = session.state.connection.worktreePath;
+  const startedAtMs = Date.now();
+  const getRun = () => session.state.runs.find((run) => run.id === runId);
+  let finished = false;
+  let metricWriteFailed = false;
+  let runDirectory: string | undefined;
+
+  const handleLines = (lines: string[]) => {
+    if (finished) return;
+    const run = getRun();
+    for (const line of lines) {
+      if (!line) continue;
+      job.logs.push(line);
+      if (job.logs.length > 200) job.logs.shift();
+      if (run) {
+        try {
+          parseMetricsFromLogLine(line, run, rootDir);
+        } catch {
+          if (!metricWriteFailed) job.logs.push('[Error] Could not store local job metrics.');
+          metricWriteFailed = true;
+        }
+      }
+      const epochMatch = line.match(/Epoch\s+(\d+)\/(\d+)/i);
+      if (epochMatch) {
+        const cur = Number(epochMatch[1]);
+        const tot = Number(epochMatch[2]);
+        const elapsed = Math.max(1, (Date.now() - startedAtMs) / 1000);
+        const perUnit = elapsed / Math.max(1, cur);
+        const rem = Math.max(0, Math.round((tot - cur) * perUnit));
+        job.progress = {
+          current: cur,
+          total: tot,
+          label: `Epoch ${cur}/${tot}`,
+          eta: cur >= tot ? 'Done' : formatDuration(rem),
+        };
+      }
+    }
+    publishLocalJob(rootDir, job, run);
+  };
+
+  const finish = (code: number | null, signal: NodeJS.Signals | null, error?: string) => {
+    if (finished) return;
+    finished = true;
+    const workspaceJobs = localJobsByWorkspace.get(rootDir);
+    const record = workspaceJobs?.get(job.id);
+    if (record?.stopTimer) clearTimeout(record.stopTimer);
+    workspaceJobs?.delete(job.id);
+    if (workspaceJobs?.size === 0) localJobsByWorkspace.delete(rootDir);
+    const run = getRun();
+    if (!run) return;
+    const totalSec = Math.max(1, Math.round((Date.now() - startedAtMs) / 1000));
+    job.runtimeSeconds = totalSec;
+    job.runtime = formatDuration(totalSec);
+    run.duration = job.runtime;
+
+    if (record?.cancellationRequested || signal === 'SIGTERM' || signal === 'SIGKILL') {
+      job.state = 'CANCELLED';
+      job.estimatedStart = 'Cancelled';
+      run.status = 'FAILED';
+    } else if (code === 0) {
+      job.state = 'COMPLETED';
+      job.estimatedStart = 'Completed';
+      run.status = 'FINISHED';
+    } else {
+      job.state = 'FAILED';
+      job.estimatedStart = error ? 'Could not start' : 'Exited (' + code + ')';
+      job.failureReason = error ?? ('Process exited with code ' + code);
+      job.logs.push('[Error] ' + job.failureReason);
+      run.status = 'FAILED';
+    }
+
+    run.artifacts = [
+      {
+        name: 'stdout_tail.log',
+        type: 'log',
+        size: `${Math.max(1, Math.round(job.logs.join('\n').length / 1024))} KB`,
+        preview: job.logs.slice(-25).join('\n') || '(no output)',
+      },
+      ...run.artifacts.filter((a) => a.name !== 'stdout_tail.log'),
+    ];
+    try {
+      persistLocalRun(rootDir, run);
+      if (runDirectory) {
+        writeJsonSafe(hubFile(rootDir, 'run-retention/' + path.basename(runDirectory) + '.json'), {
+          owner: run.user, jobId: job.id, runId, completedAt: Date.now(),
+        });
+      }
+      if (job.state !== 'CANCELLED') {
+        appendActivityLocal(session, job.user, job.state === 'COMPLETED' ? 'completed job' : 'job failed',
+          '#' + job.id + ' (' + job.name + ')', 'jobs', job.id);
+      }
+    } catch {
+      job.logs.push('[Error] Could not store the local job result.');
+    }
+    publishLocalJob(rootDir, job, run);
+  };
+
+  let scriptAbs: string;
+  try {
+    pruneLocalWorkingCopies(rootDir, job.user);
+    runDirectory = createLocalRunDirectory(rootDir, snapDir);
+    scriptAbs = resolveSafeWorkspacePath(runDirectory, job.script);
+    if (!fs.statSync(scriptAbs).isFile()) throw new Error('The snapshot entrypoint is not a regular file.');
+  } catch (error) {
+    finish(null, null, error instanceof Error ? error.message : 'Could not prepare the job working copy.');
+    return;
+  }
+
+  const candidates = process.platform === 'win32' ? [['python'], ['python3'], ['py', '-3']] : [['python3'], ['python']];
+  const tryPython = (attempt: number) => {
+    const candidate = candidates[attempt];
+    if (!candidate) {
+      finish(null, null, 'Python 3 was not found on PATH.');
+      return;
+    }
+    const [executable, ...args] = candidate;
+    const proc = spawn(executable, [...args, '-u', scriptAbs], {
+      cwd: runDirectory,
+      shell: false,
+      windowsHide: true,
+      env: {
+        ...process.env,
+        GRIDHELM_SNAPSHOT: job.snapshotId,
+        GRIDHELM_RUN_ID: runId,
+        GRIDHELM_WORKSPACE: rootDir,
+        GRIDHELM_RUN_DIRECTORY: runDirectory,
+        MLFLOW_TRACKING_URI: 'file://' + path.join(rootDir, '.mlflow'),
+      },
+    });
+    let workspaceJobs = localJobsByWorkspace.get(rootDir);
+    if (!workspaceJobs) {
+      workspaceJobs = new Map();
+      localJobsByWorkspace.set(rootDir, workspaceJobs);
+    }
+    const record = { proc, job, runDirectory: runDirectory!, startedAtMs, submittedBy: session.token, cancellationRequested: false };
+    workspaceJobs.set(job.id, record);
+    publishLocalJob(rootDir, job, getRun());
+    let startupFailed = false;
+    proc.once('spawn', () => job.logs.push('Working copy: ' + runDirectory));
+    for (const stream of [proc.stdout, proc.stderr]) {
+      let pending = '';
+      stream.setEncoding('utf8');
+      stream.on('data', (chunk: string) => {
+        const lines = (pending + chunk).split(/\r?\n/);
+        pending = lines.pop()!.slice(-65536);
+        handleLines(lines);
+      });
+      stream.once('end', () => handleLines([pending]));
+    }
+    proc.once('error', (error: NodeJS.ErrnoException) => {
+      if (proc.pid === undefined && (error.code === 'ENOENT' || error.code === 'ENOTDIR')) {
+        startupFailed = true;
+        if (!record.cancellationRequested) tryPython(attempt + 1);
+        else finish(null, 'SIGTERM');
+      } else {
+        finish(null, null, error.message);
+      }
+    });
+    proc.once('close', (code, signal) => {
+      if (!startupFailed) finish(code, signal);
+    });
+  };
+  tryPython(0);
+}
+
+function analyzeSlurmFailure(
+  job: SlurmJob | undefined,
+  question: string,
+  gpus: GpuDevice[]
+): { category: string; analysis: string } {
+  const logText = (job?.logs || []).join('\n');
+  const qLower = question.toLowerCase();
+  const freeGpus = gpus.filter((g) => g.allocatedJobId === null).length;
+
+  if (
+    logText.includes('OutOfMemoryError') ||
+    logText.includes('CUDA out of memory') ||
+    qLower.includes('oom') ||
+    qLower.includes('memory')
+  ) {
+    const allocMatch = logText.match(/Tried to allocate ([0-9.]+ [GM]iB)/i);
+    const allocNote = allocMatch ? ` (failed allocating ${allocMatch[1]})` : '';
+    return {
+      category: 'CUDA Out of Memory',
+      analysis: [
+        `1. Plain-English Cause: GPU VRAM was exhausted during forward/backward activation storage${allocNote}.`,
+        `2. Immediate Fix: Halve per-GPU batch_size and double grad_accum or enable gradient checkpointing and bf16 mixed precision.`,
+        `3. Cluster Option: Currently ${freeGpus} GPU(s) report free — use "Clone" to adjust memory or GPU count.`,
+      ].join('\n\n'),
+    };
+  }
+
+  if (
+    logText.includes('TIME LIMIT') ||
+    job?.failureReason?.toLowerCase().includes('time limit') ||
+    qLower.includes('time')
+  ) {
+    return {
+      category: 'SLURM Time Limit Reached',
+      analysis: [
+        `1. Plain-English Cause: The scheduler stopped Job #${job?.id || ''} because runtime exceeded the requested wallclock limit (${job?.timeLimit || '04:00:00'}).`,
+        `2. Immediate Fix: Click "Clone" and increase --time, and pass your latest checkpoint path to resume cleanly.`,
+      ].join('\n\n'),
+    };
+  }
+
+  if (logText.includes('ModuleNotFoundError') || logText.includes('ImportError')) {
+    const modMatch = logText.match(/No module named ['"]([^'"]+)['"]/);
+    return {
+      category: 'Missing Python Dependency',
+      analysis: [
+        `1. Plain-English Cause: Python could not import ${modMatch ? `"${modMatch[1]}"` : 'a required module'} in this environment.`,
+        `2. Immediate Fix: Activate your cluster virtualenv/conda env inside the SLURM script before running ${job?.script || 'your script'}.`,
+      ].join('\n\n'),
+    };
+  }
+
+  if (logText.includes('SyntaxError') || logText.includes('IndentationError')) {
+    return {
+      category: 'Python Syntax Error',
+      analysis: [
+        `1. Plain-English Cause: ${job?.script || 'The script'} failed parsing before execution started.`,
+        `2. Immediate Fix: Inspect the line referenced in Live Logs, fix it in the Code panel, and resubmit a fresh snapshot.`,
+      ].join('\n\n'),
+    };
+  }
+
+  if (job?.state === 'CANCELLED' || logText.includes('CANCELLED') || qLower.includes('cancel')) {
+    return {
+      category: 'Cancelled by User or Scheduler',
+      analysis: [
+        `1. Plain-English Cause: Job #${job?.id || ''} was terminated manually or preempted by the scheduler.`,
+        `2. Immediate Fix: Click "Resubmit" to requeue the exact frozen snapshot ${job?.snapshotId || ''}.`,
+      ].join('\n\n'),
+    };
+  }
+
+  if (logText.includes('NCCL') || qLower.includes('nccl') || qLower.includes('hang')) {
+    return {
+      category: 'Multi-GPU NCCL Communication Error',
+      analysis: [
+        `1. Plain-English Cause: Distributed GPU ranks lost synchronization or timed out on a collective operation.`,
+        `2. Immediate Fix: Add "export TORCH_NCCL_ASYNC_ERROR_HANDLING=1" to your SLURM script so deadlocked ranks fail fast.`,
+      ].join('\n\n'),
+    };
+  }
+
+  if (job?.state === 'PENDING') {
+    return {
+      category: 'Queued in Scheduler',
+      analysis: [
+        `1. Queue Status: Job #${job.id} is waiting for ${job.gpus}x ${job.gpuType} on ${job.partition} (${job.estimatedStart}).`,
+        `2. Cluster Availability: Currently ${freeGpus} GPU(s) are free.`,
+      ].join('\n\n'),
+    };
+  }
+
+  return {
+    category: job ? `Job #${job.id} Diagnostics` : 'Cluster Diagnostics',
+    analysis: [
+      `1. Status Summary: ${job ? `Job #${job.id} (${job.name}) is ${job.state} on ${job.node} using snapshot ${job.snapshotId}.` : 'Workspace connected.'}`,
+      `2. Last Output: ${job?.logs.slice(-3).join(' | ') || 'No errors detected in logs.'}`,
+    ].join('\n\n'),
+  };
+}
+
+// ---------- Public Agent Download & Auth Endpoints ----------
+
+app.get('/api/cluster/agent.py', (_req, res) => {
+  res.setHeader('Content-Type', 'text/x-python; charset=utf-8');
+  res.setHeader('Content-Disposition', 'attachment; filename="cluster_agent.py"');
+  res.send(CLUSTER_AGENT_PY);
+});
+
+post('/api/auth/login', async (req, res) => {
+  const { mode, user, host, port, jumpHost, workspacePath, initIfEmpty } = req.body ?? {};
+  if (mode !== 'ssh' && mode !== 'local') {
+    res.status(400).json({ error: 'Connection mode must be "ssh" or "local".' });
+    return;
+  }
+  if (typeof user !== 'string' || !SAFE_USER_RE.test(user.trim())) {
+    res.status(400).json({ error: 'Valid username is required (letters, numbers, ., _, -).' });
+    return;
+  }
+  if (typeof workspacePath !== 'string' || !workspacePath.trim() || workspacePath.includes('\0') ||
+      (mode === 'ssh' && !SAFE_PATH_RE.test(workspacePath.trim())) ||
+      (mode === 'local' && /^[\\/]{2}/.test(workspacePath.trim()))) {
+    res.status(400).json({ error: 'Valid workspace path is required.' });
+    return;
+  }
+
+  const cleanUser = user.trim();
+  const cleanWorkspace = workspacePath.trim();
+  const token = crypto.randomBytes(32).toString('hex');
+
+  const emptyState: ClusterState = {
+    connection: {
+      mode,
+      host: mode === 'ssh' ? String(host || '') : 'localhost',
+      user: cleanUser,
+      jumpHost: jumpHost ? String(jumpHost).trim() : undefined,
+      worktreePath: cleanWorkspace,
+      sshConnected: true,
+      agentPid: process.pid,
+      agentRamMb: +(process.memoryUsage().rss / (1024 * 1024)).toFixed(1),
+      mlflowTunnelOpen: false,
+      mlflowLocalUrl: 'http://127.0.0.1:5000',
+      slurmAvailable: false,
+      slurmVersion: 'Detecting...',
+      lastSyncMs: 0,
+    },
+    currentBranch: 'main',
+    branches: ['main'],
+    editMode: 'browser',
+    entries: [],
+    dirtyPaths: [],
+    conflictPaths: [],
+    activeFile: null,
+    commits: [],
+    incomingUpdate: null,
+    snapshots: [],
+    jobs: [],
+    presets: [],
+    gpus: [],
+    runs: [],
+    team: [],
+    activities: [],
+  };
+
+  const session: SessionContext = {
+    token,
+    mode,
+    state: emptyState,
+    currentDir: '.',
+    selectedFilePath: null,
+    sseClients: new Set(),
+    sshProcess: null,
+    mlflowForwardProcess: null,
+    sshBuffer: '',
+    rpcSeq: 0,
+    pendingRpc: new Map(),
+    activeRequests: 0,
+    lastActiveAt: Date.now(),
+    pollTimer: null,
+  };
+
+  if (mode === 'local') {
+    const absRoot = path.resolve(cleanWorkspace);
+    if (!isAllowedLocalRoot(absRoot)) {
+      res.status(400).json({ error: 'System root directories cannot be used as a workspace.' });
+      return;
+    }
+    if (!fs.existsSync(absRoot)) {
+      if (!initIfEmpty) {
+        res.status(404).json({ error: `Directory "${absRoot}" does not exist. Enable "Initialize Git & .hub/ if empty" to create it.` });
+        return;
+      }
+    }
+    try {
+      if (fs.existsSync(absRoot) && !isAllowedLocalRoot(fs.realpathSync.native(absRoot))) {
+        res.status(400).json({ error: 'System root directories cannot be used as a workspace.' });
+        return;
+      }
+      if (initIfEmpty) {
+        await initWorkspaceIfEmpty(absRoot, cleanUser);
+      } else if (!fs.statSync(absRoot).isDirectory()) {
+        res.status(400).json({ error: 'Workspace path must be a directory.' });
+        return;
+      }
+      session.state.connection.worktreePath = fs.realpathSync.native(absRoot);
+      updatePresenceFileLocal(session.state.connection.worktreePath, cleanUser, 'code', 'Workspace root');
+      await refreshLocalState(session);
+    } catch (err: unknown) {
+      res.status(500).json({ error: err instanceof Error ? err.message : 'Failed to open local workspace.' });
+      return;
+    }
+
+    session.pollTimer = setInterval(() => {
+      if (!session.sseClients.size) return;
+      try {
+        for (const { job, startedAtMs } of localJobsFor(session)) {
+          if (job.state === 'RUNNING') {
+            job.runtimeSeconds = Math.round((Date.now() - startedAtMs) / 1000);
+            job.runtime = formatDuration(job.runtimeSeconds);
+          }
+        }
+        session.state.team = loadLocalPresence(session.state.connection.worktreePath);
+        broadcastState(session);
+      } catch {}
+    }, 2000);
+
+    sessions.set(token, session);
+    res.json({ ok: true, token, state: session.state });
+    return;
+  }
+
+  // SSH Mode
+  if (typeof host !== 'string' || !SAFE_HOST_RE.test(host.trim())) {
+    res.status(400).json({ error: 'Valid SSH host is required.' });
+    return;
+  }
+  const cleanHost = host.trim();
+  const cleanPort = Number(port) || 22;
+  if (!Number.isInteger(cleanPort) || cleanPort < 1 || cleanPort > 65535) {
+    res.status(400).json({ error: 'Invalid SSH port.' });
+    return;
+  }
+  const cleanJump = typeof jumpHost === 'string' && jumpHost.trim() ? jumpHost.trim() : undefined;
+  if (cleanJump && !SAFE_JUMP_RE.test(cleanJump)) {
+    res.status(400).json({ error: 'Invalid jump host format.' });
+    return;
+  }
+
+  const remoteArgs = [
+    '-o', 'BatchMode=yes',
+    '-o', 'ConnectTimeout=6',
+    '-o', 'ServerAliveInterval=30',
+    '-p', String(cleanPort),
+  ];
+  if (cleanJump) remoteArgs.push('-J', cleanJump);
+  remoteArgs.push(`${cleanUser}@${cleanHost}`, `GRIDHELM_WORKSPACE=${cleanWorkspace}`, 'python3', '~/bin/cluster_agent.py');
+
+  session.sshArgs = remoteArgs;
+  session.sshPort = cleanPort;
+  try {
+    await connectSsh(session);
+    session.pollTimer = setInterval(() => void pollSsh(session), 2000);
+    sessions.set(token, session);
+    res.json({ ok: true, token, state: session.state });
+  } catch (err: unknown) {
+    closeSshProcesses(session);
+    const msg = err instanceof Error ? err.message : 'Unable to connect via SSH';
+    res.status(502).json({
+      error: `${msg}. Ensure key-based SSH access works to ${cleanUser}@${cleanHost} and ~/bin/cluster_agent.py is installed.`,
+    });
+  }
+});
+
+post('/api/auth/logout', (req, res) => {
+  const token = extractBearerToken(req);
+  if (token) destroySession(token);
+  res.json({ ok: true });
+});
+
+// ---------- Authenticated Cluster Routes ----------
+
+app.get('/api/cluster/events', requireAuth, (req, res) => {
+  const session = getCtx(req);
+  res.setHeader('Content-Type', 'text/event-stream');
+  res.setHeader('Connection', 'keep-alive');
+  res.flushHeaders();
+
+  session.sseClients.add(res);
+  broadcastState(session);
+
+  res.once('close', () => {
+    session.sseClients.delete(res);
+  });
+});
+
+app.get('/api/cluster/state', requireAuth, (req, res) => {
+  res.json(getCtx(req).state);
+});
+
+post('/api/cluster/folder', requireAuth, async (req, res) => {
+  const session = getCtx(req);
+  const { path: dirPath } = req.body ?? {};
+  const nextDir = typeof dirPath === 'string' && dirPath.trim() ? dirPath.trim() : '.';
+  try {
+    if (session.mode === 'ssh') {
+      validateWorkspacePath(nextDir);
+      const previousDirectory = session.currentDir;
+      session.currentDir = nextDir;
+      try {
+        if (!session.sshProcess) throw new Error('SSH agent is not connected');
+        await refreshSshState(session);
+      } catch (error) {
+        if (session.currentDir === nextDir) session.currentDir = previousDirectory;
+        throw error;
+      }
+    } else {
+      const rootDir = session.state.connection.worktreePath;
+      const target = resolveSafeWorkspacePath(rootDir, nextDir);
+      if (!fs.statSync(target).isDirectory()) throw new Error('Workspace path is not a directory');
+      session.state.entries = listLocalFolder(rootDir, nextDir);
+      session.currentDir = nextDir;
+    }
+    broadcastState(session);
+    res.json({ ok: true, currentDir: session.currentDir, state: session.state });
+  } catch (err: unknown) {
+    res.status(400).json({ error: err instanceof Error ? err.message : 'Invalid directory' });
+  }
+});
+
+post('/api/cluster/files/open', requireAuth, async (req, res) => {
+  const session = getCtx(req);
+  const { path: filePath } = req.body ?? {};
+  if (typeof filePath !== 'string' || !filePath.trim()) {
+    res.status(400).json({ error: 'File path is required' });
+    return;
+  }
+  try {
+    if (session.mode === 'ssh') {
+      validateWorkspacePath(filePath);
+      const selection = (session.fileSelectionVersion ?? 0) + 1;
+      session.fileSelectionVersion = selection;
+      session.selectedFilePath = filePath;
+      try {
+        await refreshSshSelectedFile(session);
+      } catch (error) {
+        if (session.fileSelectionVersion === selection) session.selectedFilePath = session.state.activeFile?.path ?? null;
+        throw error;
+      }
+    } else {
+      const rootDir = session.state.connection.worktreePath;
+      const selection = (session.fileSelectionVersion ?? 0) + 1;
+      session.fileSelectionVersion = selection;
+      const file = await readLocalWorkspaceFile(rootDir, filePath, session.state.connection.user);
+      if (session.fileSelectionVersion === selection) {
+        session.selectedFilePath = filePath;
+        session.state.activeFile = file;
+        updatePresenceFileLocal(rootDir, session.state.connection.user, 'code', filePath);
+        session.state.team = loadLocalPresence(rootDir);
+      }
+    }
+    broadcastState(session);
+    res.json({ ok: true, state: session.state });
+  } catch (err: unknown) {
+    res.status(404).json({ error: err instanceof Error ? err.message : 'Unable to open file' });
+  }
+});
+
+post('/api/cluster/files/create', requireAuth, async (req, res) => {
+  const session = getCtx(req);
+  const { path: filePath, content } = req.body ?? {};
+  if (typeof filePath !== 'string' || !filePath.trim()) {
+    res.status(400).json({ error: 'File path is required' });
+    return;
+  }
+  const cleanPath = filePath.trim().replace(/^\/+/, '');
+  const initialContent = typeof content === 'string' ? content : '';
+
+  try {
+    if (session.mode === 'ssh') {
+      await callAgent(session, 'write_file', { path: cleanPath, content: initialContent, createOnly: true });
+      session.selectedFilePath = cleanPath;
+      await refreshSshState(session);
+    } else {
+      const rootDir = session.state.connection.worktreePath;
+      const target = resolveSafeWorkspacePath(rootDir, cleanPath);
+      if (fs.existsSync(target)) {
+        res.status(409).json({ error: 'File already exists' });
+        return;
+      }
+      fs.mkdirSync(path.dirname(target), { recursive: true });
+      fs.writeFileSync(target, initialContent, { encoding: 'utf8', flag: 'wx' });
+      session.selectedFilePath = cleanPath;
+      appendActivityLocal(session, session.state.connection.user, 'created file', cleanPath, 'code', cleanPath);
+      await refreshLocalState(session);
+    }
+    broadcastState(session);
+    res.json({ ok: true, path: cleanPath, state: session.state });
+  } catch (err: unknown) {
+    res.status(400).json({ error: err instanceof Error ? err.message : 'Unable to create file' });
+  }
+});
+
+post('/api/cluster/files/save', requireAuth, async (req, res) => {
+  const session = getCtx(req);
+  const { path: filePath, content, expectedMtimeMs, force } = req.body ?? {};
+  if (typeof filePath !== 'string' || typeof content !== 'string' ||
+      (expectedMtimeMs !== undefined && !Number.isFinite(expectedMtimeMs))) {
+    res.status(400).json({ error: 'Invalid file path or content' });
+    return;
+  }
+  const expectedRevision = force === true ? undefined : expectedMtimeMs;
+
+  try {
+    if (session.mode === 'ssh') {
+      const result = await callAgent(session, 'write_file', {
+        path: filePath,
+        content,
+        expectedMtimeMs: expectedRevision,
+      });
+      if (result.conflict) {
+        res.status(409).json(result);
+        return;
+      }
+      await refreshSshState(session).catch(() => {});
+      broadcastState(session);
+      res.json({ ok: true, path: filePath, savedMtimeMs: result.mtimeMs, state: session.state });
+      return;
+    }
+
+    const rootDir = session.state.connection.worktreePath;
+    const target = resolveSafeWorkspacePath(rootDir, filePath);
+    if (typeof expectedRevision === 'number') {
+      const stat = fs.lstatSync(target, { throwIfNoEntry: false });
+      if (!stat?.isFile()) {
+        res.status(409).json({ conflict: true, error: 'File was removed or replaced since you opened it.', serverContent: '' });
+        return;
+      }
+      const currentMtime = Math.round(stat.mtimeMs);
+      if (currentMtime !== expectedRevision) {
+        const serverContent = readEditorText(target);
+        res.status(409).json({
+          conflict: true,
+          error: serverContent === undefined ? 'The changed file exceeds 2 MB. Open it outside GridHelm.' : 'File changed on disk since you opened it.',
+          serverMtimeMs: currentMtime,
+          serverContent,
+        });
+        return;
+      }
+    }
+
+    fs.mkdirSync(path.dirname(target), { recursive: true });
+    fs.writeFileSync(target, content, 'utf8');
+    const savedMtimeMs = Math.round(fs.statSync(target).mtimeMs);
+    const selection = session.fileSelectionVersion;
+    await Promise.all([
+      getLocalChangedPaths(rootDir).then((changes) => Object.assign(session.state, changes)),
+      (async () => {
+        if (session.selectedFilePath !== filePath) return;
+        const file = await readLocalWorkspaceFile(rootDir, filePath, session.state.connection.user);
+        if (session.selectedFilePath === filePath && session.fileSelectionVersion === selection) session.state.activeFile = file;
+      })().catch(() => {}),
+    ]);
+    try {
+      session.state.entries = listLocalFolder(rootDir, session.currentDir);
+    } catch {}
+    broadcastState(session);
+    res.json({ ok: true, path: filePath, savedMtimeMs, state: session.state });
+  } catch (err: unknown) {
+    res.status(500).json({ error: err instanceof Error ? err.message : 'Save failed' });
+  }
+});
+
+post('/api/cluster/files/note', requireAuth, async (req, res) => {
+  const session = getCtx(req);
+  const { path: filePath, text } = req.body ?? {};
+  if (typeof filePath !== 'string' || typeof text !== 'string' || !text.trim()) {
+    res.status(400).json({ error: 'File path and note text are required' });
+    return;
+  }
+
+  const note: FileNote = {
+    id: `fn-${Date.now()}`,
+    author: session.state.connection.user,
+    text: text.trim(),
+    timestamp: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }),
+  };
+
+  if (session.mode === 'local') {
+    const rootDir = session.state.connection.worktreePath;
+    const notesFile = hubFile(rootDir, 'notes.json');
+    const allNotes = readJsonSafe<Record<string, FileNote[]>>(notesFile, {});
+    allNotes[filePath] = [note, ...(allNotes[filePath] || [])];
+    writeJsonSafe(notesFile, allNotes);
+    await refreshLocalState(session);
+  } else if (session.state.activeFile && session.state.activeFile.path === filePath) {
+    session.state.activeFile.notes = [note, ...(session.state.activeFile.notes || [])];
+  }
+
+  broadcastState(session);
+  res.json({ ok: true, state: session.state });
+});
+
+post('/api/cluster/files/resolve', requireAuth, async (req, res) => {
+  const session = getCtx(req);
+  const { path: filePath, resolution } = req.body ?? {};
+  if (typeof filePath !== 'string' || !['current', 'incoming', 'both'].includes(resolution)) {
+    res.status(400).json({ error: 'Invalid conflict resolution payload' });
+    return;
+  }
+
+  try {
+    if (session.mode === 'ssh') {
+      const f = await callAgent(session, 'read_file', { path: filePath });
+      let resolved = String(f.content || '');
+      if (resolution === 'incoming' && typeof f.incomingContent === 'string') {
+        resolved = f.incomingContent;
+      } else if (resolution === 'both' && typeof f.incomingContent === 'string') {
+        resolved = mergeLineContent(resolved, f.incomingContent);
+      }
+      await callAgent(session, 'write_file', { path: filePath, content: resolved, expectedMtimeMs: null });
+      await refreshSshState(session);
+    } else {
+      const rootDir = session.state.connection.worktreePath;
+      const target = resolveSafeWorkspacePath(rootDir, filePath);
+      const oursRes = await runExec('git', ['show', `:2:${filePath}`], rootDir);
+      const theirsRes = await runExec('git', ['show', `:3:${filePath}`], rootDir);
+      const curText = oursRes.ok ? oursRes.stdout : fs.readFileSync(target, 'utf8');
+      let resolved = curText;
+      if (resolution === 'incoming' && theirsRes.ok) {
+        resolved = theirsRes.stdout;
+      } else if (resolution === 'both' && theirsRes.ok) {
+        resolved = mergeLineContent(curText, theirsRes.stdout);
+      }
+      fs.writeFileSync(target, resolved, 'utf8');
+      await runExec('git', ['add', filePath], rootDir);
+      appendActivityLocal(session, session.state.connection.user, 'resolved merge conflict in', filePath, 'code', filePath);
+      await refreshLocalState(session);
+    }
+    broadcastState(session);
+    res.json({ ok: true, state: session.state });
+  } catch (err: unknown) {
+    res.status(500).json({ error: err instanceof Error ? err.message : 'Conflict resolution failed' });
+  }
+});
+
+post('/api/cluster/mode', requireAuth, (req, res) => {
+  const session = getCtx(req);
+  const { editMode } = req.body ?? {};
+  if (editMode !== 'browser' && editMode !== 'local-sync') {
+    res.status(400).json({ error: 'Invalid editMode' });
+    return;
+  }
+  session.state.editMode = editMode as EditMode;
+  broadcastState(session);
+  res.json({ ok: true, state: session.state });
+});
+
+post('/api/cluster/git/commit', requireAuth, async (req, res) => {
+  const session = getCtx(req);
+  const { message, paths } = req.body ?? {};
+  if (typeof message !== 'string' || !message.trim()) {
+    res.status(400).json({ error: 'Commit message is required' });
+    return;
+  }
+  if (!Array.isArray(paths) || !paths.length || paths.length > 500 || paths.some((filename) =>
+    typeof filename !== 'string' || !filename || isProtectedGitPath(filename))) {
+    res.status(400).json({ error: 'Select between 1 and 500 changed files. Private workspace files cannot be committed through GridHelm.' });
+    return;
+  }
+
+  try {
+    if (session.mode === 'ssh') {
+      const result = await callAgent(session, 'git_commit', { message: message.trim(), paths });
+      if (!result.ok) {
+        res.status(400).json({ error: String(result.error || result.output || 'Git commit failed') });
+        return;
+      }
+      await refreshSshState(session);
+      broadcastState(session);
+      res.json({ ok: Boolean(result.ok), output: result.output, state: session.state });
+      return;
+    }
+
+    const rootDir = session.state.connection.worktreePath;
+    const output = await commitReviewedPaths(rootDir, message.trim(), paths);
+    appendActivityLocal(session, session.state.connection.user, 'committed on', session.state.currentBranch, 'code');
+    await refreshLocalState(session);
+    broadcastState(session);
+    res.json({ ok: true, output, state: session.state });
+  } catch (err: unknown) {
+    res.status(400).json({ error: err instanceof Error ? err.message : 'Commit failed' });
+  }
+});
+
+post('/api/cluster/git/branch', requireAuth, async (req, res) => {
+  const session = getCtx(req);
+  const { branch, create } = req.body ?? {};
+  if (typeof branch !== 'string' || !branch.trim() || !SAFE_BRANCH_RE.test(branch.trim())) {
+    res.status(400).json({ error: 'Valid branch name is required' });
+    return;
+  }
+
+  const cleanBranch = branch.trim();
+  try {
+    if (session.mode === 'ssh') {
+      const r = await callAgent(session, 'git_checkout', { branch: cleanBranch, create: Boolean(create) });
+      if (!r.ok) {
+        res.status(400).json({ error: String(r.output || 'Branch switch failed') });
+        return;
+      }
+      await refreshSshState(session);
+    } else {
+      const rootDir = session.state.connection.worktreePath;
+      const args = create ? ['checkout', '-b', cleanBranch] : ['checkout', cleanBranch];
+      const r = await runExec('git', args, rootDir);
+      if (!r.ok) {
+        res.status(400).json({ error: r.stderr || r.stdout || 'Branch switch failed' });
+        return;
+      }
+      appendActivityLocal(session, session.state.connection.user, create ? 'created branch' : 'switched to branch', cleanBranch, 'code');
+      await refreshLocalState(session);
+    }
+    broadcastState(session);
+    res.json({ ok: true, state: session.state });
+  } catch (err: unknown) {
+    res.status(500).json({ error: err instanceof Error ? err.message : 'Branch error' });
+  }
+});
+
+post('/api/cluster/git/pull', requireAuth, async (req, res) => {
+  const session = getCtx(req);
+  try {
+    if (session.mode === 'ssh') {
+      const result = await callAgent(session, 'git_pull');
+      await refreshSshState(session);
+      broadcastState(session);
+      res.json({ ok: Boolean(result.ok), output: result.output, state: session.state });
+      return;
+    }
+
+    const rootDir = session.state.connection.worktreePath;
+    const r = await runExec('git', ['pull', '--rebase'], rootDir);
+    if (!r.ok) {
+      res.status(400).json({ error: r.stderr || r.stdout || 'Git pull failed (no remote configured?)' });
+      return;
+    }
+    appendActivityLocal(session, session.state.connection.user, 'pulled', session.state.currentBranch, 'code');
+    await refreshLocalState(session);
+    broadcastState(session);
+    res.json({ ok: true, output: r.stdout, state: session.state });
+  } catch (err: unknown) {
+    res.status(500).json({ error: err instanceof Error ? err.message : 'Git pull failed' });
+  }
+});
+
+post('/api/cluster/git/push', requireAuth, async (req, res) => {
+  const session = getCtx(req);
+  try {
+    if (session.mode === 'ssh') {
+      const result = await callAgent(session, 'git_push');
+      await refreshSshState(session);
+      broadcastState(session);
+      res.json({ ok: Boolean(result.ok), output: result.output, state: session.state });
+      return;
+    }
+
+    const rootDir = session.state.connection.worktreePath;
+    const r = await runExec('git', ['push'], rootDir);
+    if (!r.ok) {
+      res.status(400).json({ error: r.stderr || r.stdout || 'Git push failed (no upstream remote configured?)' });
+      return;
+    }
+    appendActivityLocal(session, session.state.connection.user, 'pushed', session.state.currentBranch, 'code');
+    await refreshLocalState(session);
+    broadcastState(session);
+    res.json({ ok: true, output: r.stdout, state: session.state });
+  } catch (err: unknown) {
+    res.status(500).json({ error: err instanceof Error ? err.message : 'Git push failed' });
+  }
+});
+
+post('/api/cluster/presets/save', requireAuth, (req, res) => {
+  const session = getCtx(req);
+  const { name, script, partition, gpus, gpuType, memoryGb, timeLimit } = req.body ?? {};
+  if (typeof name !== 'string' || !name.trim()) {
+    res.status(400).json({ error: 'Preset name is required' });
+    return;
+  }
+  const preset: JobPreset = {
+    id: `preset-${Date.now()}`,
+    name: name.trim(),
+    script: typeof script === 'string' && script.trim() ? script.trim() : 'train.py',
+    partition: typeof partition === 'string' && /^[\w.-]+$/.test(partition) ? partition : 'gpu-a100',
+    gpus: Math.max(1, Math.min(8, Number(gpus) || 1)),
+    gpuType: typeof gpuType === 'string' ? gpuType : 'A100-80GB',
+    memoryGb: Math.max(16, Math.min(512, Number(memoryGb) || 64)),
+    timeLimit: typeof timeLimit === 'string' ? timeLimit : '04:00:00',
+  };
+  session.state.presets.push(preset);
+  if (session.mode === 'local') {
+    writeJsonSafe(hubFile(session.state.connection.worktreePath, 'presets.json'), session.state.presets);
+  }
+  broadcastState(session);
+  res.json({ ok: true, state: session.state });
+});
+
+post('/api/cluster/jobs/submit', requireAuth, async (req, res) => {
+  const session = getCtx(req);
+  let request;
+  try {
+    request = parseJobRequest(req.body ?? {});
+  } catch (error) {
+    res.status(400).json({ error: error instanceof Error ? error.message : 'Invalid job request' });
+    return;
+  }
+  const { name, script: cleanScript, partition: cleanPartition, gpus: gpuCount, memoryGb: mem, timeLimit, customSlurm } = request;
+  const gpuType = cleanPartition === 'gpu-h100' ? 'H100-80GB' : cleanPartition === 'gpu-a100' ? 'A100-80GB' : 'GPU';
+  const snapId = 'snap-' + crypto.randomBytes(8).toString('hex');
+  const generatedScript = customSlurm.trim() ? customSlurm : makeSlurmScript(request, snapId);
+
+  if (session.mode === 'ssh') {
+    try {
+      const snap = await callAgent(session, 'create_snapshot', { snapId, entrypoint: cleanScript });
+      const snapshot: CodeSnapshot = {
+        id: snapId,
+        commitHash: String(snap.commitHash || 'HEAD'),
+        branch: String(snap.branch || session.state.currentBranch),
+        hasUncommittedPatch: Boolean(snap.hasUncommittedPatch),
+        patchSummary: snap.hasUncommittedPatch ? 'HEAD + uncommitted changes frozen' : 'Clean commit HEAD',
+        diffPreview: String(snap.diffPreview || ''),
+        createdAt: new Date().toISOString(),
+        author: session.state.connection.user,
+      };
+      const record = {
+        name, user: session.state.connection.user, script: cleanScript, partition: cleanPartition,
+        gpus: gpuCount, gpuType, memoryGb: mem, timeLimit, snapshot, submittedAt: snapshot.createdAt,
+      };
+      const sbatchRes = await callAgent(session, 'sbatch', { script: generatedScript, snapId, record });
+      if (sbatchRes.error || !sbatchRes.jobId) {
+        res.status(502).json({ error: String(sbatchRes.error || 'Slurm did not return a job ID') });
+        return;
+      }
+      session.state.snapshots.unshift(snapshot);
+      session.focusedJobId = String(sbatchRes.jobId);
+      await refreshSshQueue(session).catch(() => {});
+      session.nextQueueRefresh = Date.now() + 20000;
+      broadcastState(session);
+      res.json({ ok: true, job: { id: String(sbatchRes.jobId), snapshotId: snapId }, warning: sbatchRes.warning, state: session.state });
+    } catch (err: unknown) {
+      res.status(502).json({ error: err instanceof Error ? err.message : 'sbatch failed' });
+    }
+    return;
+  }
+
+  // Local mode: create real snapshot copy in .hub/snapshots/<snapId>
+  const rootDir = session.state.connection.worktreePath;
+  const snapshotsDir = hubFile(rootDir, 'snapshots');
+  const snapDir = hubFile(rootDir, 'snapshots/' + snapId);
+  try {
+    if (!fs.statSync(resolveWorkspacePath(rootDir, cleanScript)).isFile()) throw new Error('Script is not a regular file');
+  } catch {
+    res.status(400).json({ error: 'Selected script does not exist in the workspace.' });
+    return;
+  }
+  let snapshotCreated = false;
+  try {
+    const paths = await localGitSnapshotCandidates(rootDir);
+    const manifest = prepareLocalSnapshot(rootDir, paths);
+    if (!manifest.files.some((file) => file.relative === cleanScript)) {
+      throw new Error('The selected script is excluded from the snapshot.');
+    }
+    enforceLocalSnapshotBudget(snapshotsDir, manifest);
+    fs.mkdirSync(snapshotsDir, { recursive: true, mode: 0o700 });
+    fs.mkdirSync(snapDir, { mode: 0o700 });
+    snapshotCreated = true;
+    copyLocalSnapshot(rootDir, snapDir, manifest);
+  } catch (error) {
+    if (snapshotCreated) {
+      try { removeLocalCopy(snapshotsDir, snapId); } catch {}
+    }
+    res.status(400).json({ error: error instanceof Error ? error.message : 'Could not prepare the local snapshot.' });
+    return;
+  }
+
+  const headRes = await runExec('git', ['rev-parse', '--short', 'HEAD'], rootDir);
+  const diffRes = await runExec('git', ['diff', 'HEAD'], rootDir);
+  const commitHash = headRes.ok && headRes.stdout ? headRes.stdout : 'working';
+  const hasPatch = Boolean(diffRes.stdout);
+
+  const snapshot: CodeSnapshot = {
+    id: snapId,
+    commitHash,
+    branch: session.state.currentBranch,
+    hasUncommittedPatch: hasPatch,
+    patchSummary: hasPatch ? 'Commit HEAD + uncommitted diff frozen' : 'Clean commit HEAD',
+    diffPreview: '',
+    createdAt: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }),
+    author: session.state.connection.user,
+  };
+  const snapshotFile = hubFile(rootDir, 'snapshots.json');
+  session.state.snapshots = [snapshot, ...readJsonSafe<CodeSnapshot[]>(snapshotFile, [])];
+  writeJsonSafe(snapshotFile, session.state.snapshots);
+
+  // Keep scheduler errors visible instead of starting a different local job.
+  if (session.state.connection.slurmAvailable) {
+    try {
+      fs.mkdirSync(hubFile(rootDir, 'logs'), { recursive: true });
+      const runDirectory = createLocalRunDirectory(rootDir, snapDir);
+      const output = hubFile(rootDir, 'logs/slurm-%j.out');
+      const stdout = await new Promise<string>((resolve, reject) => {
+        const child = execFile('sbatch', ['--parsable', '--chdir=' + runDirectory, '--output=' + output], {
+          cwd: runDirectory,
+          timeout: 15000,
+          env: {
+            ...process.env,
+            GRIDHELM_SNAPSHOT: snapId,
+            GRIDHELM_WORKSPACE: rootDir,
+            GRIDHELM_RUN_DIRECTORY: runDirectory,
+          },
+        }, (error, output) => error ? reject(error) : resolve(output));
+        child.stdin?.on('error', () => {});
+        child.stdin?.end(generatedScript);
+      });
+      const realJobId = stdout.trim().split(';')[0];
+      if (!/^\d+$/.test(realJobId)) throw new Error('Slurm returned an unexpected job ID. Check the queue before retrying.');
+      await refreshLocalState(session).catch(() => {});
+      broadcastState(session);
+      res.json({ ok: true, job: { id: realJobId, snapshotId: snapId }, state: session.state });
+    } catch (error) {
+      res.status(502).json({ error: error instanceof Error ? error.message : 'Slurm submission failed' });
+    }
+    return;
+  }
+
+  // Otherwise run via real Python 3 subprocess runner so execution, logs, Epoch progress, and failure diagnostics work locally
+  const jobId = 'local-' + crypto.randomUUID();
+  const runId = 'run-' + Date.now() + '-' + crypto.randomUUID();
+  const nowStr = new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+
+  const newJob: SlurmJob = {
+    id: jobId,
+    name: name.trim(),
+    user: session.state.connection.user,
+    script: cleanScript,
+    partition: cleanPartition,
+    gpus: gpuCount,
+    gpuType,
+    memoryGb: mem,
+    timeLimit: typeof timeLimit === 'string' ? timeLimit : '04:00:00',
+    state: 'RUNNING',
+    node: 'localhost',
+    runtime: '00:00:00',
+    runtimeSeconds: 0,
+    estimatedStart: `Started ${nowStr}`,
+    submittedAt: nowStr,
+    snapshotId: snapId,
+    mlflowRunId: runId,
+    runnerType: 'local-process',
+    progress: null,
+    logs: [
+      `[${nowStr}] Frozen snapshot ${snapId} at ${snapDir}`,
+      `[${nowStr}] Python entrypoint: ${cleanScript}`,
+    ],
+    slurmScript: generatedScript,
+  };
+
+  const newRun: ExperimentRun = {
+    id: runId,
+    name: name.trim(),
+    jobId,
+    snapshotId: snapId,
+    user: session.state.connection.user,
+    status: 'RUNNING',
+    startedAt: nowStr,
+    duration: '00:00:00',
+    isBest: false,
+    params: {
+      script: cleanScript,
+      partition: cleanPartition,
+      gpus: `${gpuCount}x`,
+      mem_gb: mem,
+      snapshot: snapId,
+    },
+    metrics: {
+      valLoss: 0,
+      trainLoss: 0,
+      perplexity: 0,
+      tokensPerSec: 0,
+    },
+    series: [],
+    artifacts: [
+      {
+        name: 'snapshot_manifest.txt',
+        type: 'log',
+        size: '1 KB',
+        preview: `Snapshot: ${snapId}\nCommit: ${commitHash}\nBranch: ${session.state.currentBranch}\nScript: ${cleanScript}`,
+      },
+    ],
+    notes: [],
+  };
+
+  persistLocalRun(rootDir, newRun);
+  session.state.jobs.unshift(newJob);
+  session.state.runs.unshift(newRun);
+  try {
+    appendActivityLocal(session, session.state.connection.user, 'launched job', `#${jobId} (${name.trim()}) · ${snapId}`, 'jobs', jobId);
+  } catch {
+    newJob.logs.push('[Error] Could not save workspace activity.');
+  }
+  launchLocalSubprocessJob(session, newJob, snapDir, newRun.id);
+  broadcastState(session);
+  res.json({ ok: true, job: newJob, state: session.state });
+});
+
+post('/api/cluster/jobs/:id/cancel', requireAuth, async (req, res) => {
+  const session = getCtx(req);
+  const jobId = String(req.params.id);
+
+  if (session.mode === 'ssh') {
+    try {
+      const job = session.state.jobs.find((entry) => entry.id === jobId && entry.user === session.state.connection.user);
+      if (!/^\d+(?:_\d+)?$/.test(jobId) || !job) {
+        res.status(404).json({ error: 'Job not found in your queue' });
+        return;
+      }
+      if (session.state.connection.slurmQueue?.status !== 'fresh') {
+        res.status(503).json({ error: 'The Slurm queue is stale. Wait for a successful refresh before cancelling.' });
+        return;
+      }
+      if (!matchesSlurmAction(job.recordKey, req.body?.recordKey)) {
+        res.status(409).json({ error: 'This job changed. Refresh the queue before cancelling.' });
+        return;
+      }
+      const result = await callAgent(session, 'scancel', { jobId, recordKey: job.recordKey });
+      if (!result.ok) {
+        res.status(502).json({ error: String(result.error || 'Slurm did not cancel the job') });
+        return;
+      }
+      session.nextQueueRefresh = 0;
+      broadcastState(session);
+      res.json({ ok: true, state: session.state });
+    } catch (err: unknown) {
+      res.status(502).json({ error: err instanceof Error ? err.message : 'scancel failed' });
+    }
+    return;
+  }
+
+  const local = localJobsFor(session).find(({ job }) => job.id === jobId);
+  const job = local?.job ?? session.state.jobs.find((entry) => entry.id === jobId);
+  if (!job) {
+    res.status(404).json({ error: 'Job not found' });
+    return;
+  }
+  if (job.state !== 'RUNNING' && job.state !== 'PENDING') {
+    res.status(409).json({ error: 'The job is no longer active.' });
+    return;
+  }
+  if (local) {
+    if (!requestLocalJobCancellation(local)) {
+      res.status(409).json({ error: local.cancellationRequested ? 'Cancellation is already in progress.' : 'The local process is no longer running.' });
+      return;
+    }
+  } else if (job.runnerType === 'slurm' && session.state.connection.slurmAvailable) {
+    const result = await runExec('scancel', [jobId], session.state.connection.worktreePath);
+    if (!result.ok) {
+      res.status(502).json({ error: result.stderr || 'The scheduler did not accept the cancellation.' });
+      return;
+    }
+  } else {
+    res.status(409).json({ error: 'The local process is no longer available.' });
+    return;
+  }
+  job.estimatedStart = 'Cancellation requested';
+  job.logs.push(`[${new Date().toLocaleTimeString()}] Cancellation requested by ${session.state.connection.user}`);
+  if (local) publishLocalJob(session.state.connection.worktreePath, job);
+  else broadcastState(session);
+  res.json({ ok: true, state: session.state });
+});
+
+post('/api/cluster/jobs/:id/resubmit', requireAuth, async (req, res) => {
+  const session = getCtx(req);
+  const src = session.state.jobs.find((j) => j.id === req.params.id);
+  if (!src) {
+    res.status(404).json({ error: 'Job not found' });
+    return;
+  }
+  if (session.mode === 'ssh') {
+    try {
+      if (src.snapshotId === 'live-cluster' || src.user !== session.state.connection.user) {
+        res.status(400).json({ error: 'Only jobs submitted by you through GridHelm can be resubmitted.' });
+        return;
+      }
+      if (!src.retryable || !matchesSlurmAction(src.recordKey, req.body?.recordKey)) {
+        res.status(409).json({ error: 'This job changed or has no isolated retry. Refresh the queue or submit a new job.' });
+        return;
+      }
+      const sbatchRes = await callAgent(session, 'resubmit_job', { jobId: src.id, recordKey: src.recordKey });
+      if (sbatchRes.error || !sbatchRes.jobId) {
+        res.status(502).json({ error: String(sbatchRes.error || 'Slurm did not return a job ID') });
+        return;
+      }
+      session.focusedJobId = String(sbatchRes.jobId);
+      await refreshSshQueue(session).catch(() => {});
+      session.nextQueueRefresh = Date.now() + 20000;
+      broadcastState(session);
+      res.json({ ok: true, job: { id: String(sbatchRes.jobId || src.id) }, state: session.state });
+    } catch (err: unknown) {
+      res.status(502).json({ error: err instanceof Error ? err.message : 'Resubmit failed' });
+    }
+    return;
+  }
+
+  const rootDir = session.state.connection.worktreePath;
+  const snapDir = hubFile(rootDir, 'snapshots/' + src.snapshotId);
+  if (!fs.existsSync(snapDir)) {
+    res.status(404).json({ error: 'The original job snapshot is unavailable.' });
+    return;
+  }
+  const newId = 'local-' + crypto.randomUUID();
+  const runId = 'run-' + Date.now() + '-' + crypto.randomUUID();
+  const nowStr = new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+
+  const cloned: SlurmJob = {
+    ...src,
+    id: newId,
+    state: 'RUNNING',
+    runtime: '00:00:00',
+    runtimeSeconds: 0,
+    estimatedStart: `Started ${nowStr}`,
+    submittedAt: nowStr,
+    mlflowRunId: runId,
+    failureReason: undefined,
+    progress: null,
+    logs: [`[${nowStr}] Resubmitted from #${src.id} using frozen snapshot ${src.snapshotId}`],
+  };
+
+  const newRun: ExperimentRun = {
+    id: runId,
+    name: `${src.name} (retry)`,
+    jobId: newId,
+    snapshotId: src.snapshotId,
+    user: session.state.connection.user,
+    status: 'RUNNING',
+    startedAt: nowStr,
+    duration: '00:00:00',
+    isBest: false,
+    params: { script: src.script, snapshot: src.snapshotId },
+    metrics: { valLoss: 0, trainLoss: 0, perplexity: 0, tokensPerSec: 0 },
+    series: [],
+    artifacts: [],
+    notes: [],
+  };
+
+  persistLocalRun(rootDir, newRun);
+  session.state.jobs.unshift(cloned);
+  session.state.runs.unshift(newRun);
+  try {
+    appendActivityLocal(session, session.state.connection.user, 'resubmitted job', `#${newId} (snapshot ${src.snapshotId})`, 'jobs', newId);
+  } catch {
+    cloned.logs.push('[Error] Could not save workspace activity.');
+  }
+  launchLocalSubprocessJob(session, cloned, snapDir, newRun.id);
+  broadcastState(session);
+  res.json({ ok: true, job: cloned, state: session.state });
+});
+
+post('/api/cluster/metrics/log', requireAuth, (req, res) => {
+  const session = getCtx(req);
+  const { runId, step, trainLoss, valLoss, lr, throughput } = req.body ?? {};
+  const run = session.state.runs.find((r) => r.id === runId);
+  if (!run || typeof step !== 'number' || !Number.isFinite(step) || step < 0) {
+    res.status(400).json({ error: 'Valid runId (with an existing run) and numeric step are required' });
+    return;
+  }
+  const tLoss = typeof trainLoss === 'number' ? trainLoss : run.metrics.trainLoss;
+  const vLoss = typeof valLoss === 'number' ? valLoss : tLoss;
+  const pt: MetricPoint = {
+    step,
+    trainLoss: tLoss,
+    valLoss: vLoss,
+    lr: typeof lr === 'number' ? lr : 0.0002,
+    throughput: typeof throughput === 'number' ? throughput : run.metrics.tokensPerSec,
+  };
+  run.metrics.trainLoss = tLoss;
+  run.metrics.valLoss = vLoss;
+  run.metrics.perplexity = +Math.exp(vLoss).toFixed(2);
+  if (typeof throughput === 'number') run.metrics.tokensPerSec = throughput;
+  run.series.push(pt);
+
+  if (session.mode === 'local') {
+    const rootDir = session.state.connection.worktreePath;
+    if (!/^[\w-]+$/.test(run.id)) {
+      res.status(400).json({ error: 'Invalid run ID.' });
+      return;
+    }
+    const file = hubFile(rootDir, 'metrics/' + run.id + '.jsonl');
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    fs.appendFileSync(file, JSON.stringify(pt) + '\n', 'utf8');
+  }
+  broadcastState(session);
+  res.json({ ok: true, state: session.state });
+});
+
+post('/api/cluster/mlflow/tunnel', requireAuth, (req, res) => {
+  const session = getCtx(req);
+  const nextOpen = !session.state.connection.mlflowTunnelOpen;
+
+  if (session.mode === 'ssh') {
+    if (nextOpen && !session.mlflowForwardProcess) {
+      const args = ['-N', '-o', 'BatchMode=yes', '-o', 'ExitOnForwardFailure=yes', '-p', String(session.sshPort ?? 22),
+        '-L', '127.0.0.1:5000:127.0.0.1:5000'];
+      if (session.state.connection.jumpHost) args.push('-J', session.state.connection.jumpHost);
+      args.push(`${session.state.connection.user}@${session.state.connection.host}`);
+      const fwd = spawn('ssh', args, { shell: false, stdio: 'ignore' });
+      session.mlflowForwardProcess = fwd;
+      const clearTunnel = () => {
+        if (session.mlflowForwardProcess === fwd) {
+          session.mlflowForwardProcess = null;
+          session.state.connection.mlflowTunnelOpen = false;
+          broadcastState(session);
+        }
+      };
+      fwd.on('error', clearTunnel);
+      fwd.on('exit', clearTunnel);
+    } else if (!nextOpen && session.mlflowForwardProcess) {
+      session.mlflowForwardProcess.kill();
+      session.mlflowForwardProcess = null;
+    }
+    session.state.connection.mlflowTunnelOpen = nextOpen;
+    broadcastState(session);
+    res.json({ ok: true, state: session.state });
+    return;
+  }
+
+  // Local mode: probe port 5000 honestly
+  if (nextOpen) {
+    const sock = net.createConnection({ host: '127.0.0.1', port: 5000 });
+    sock.setTimeout(900);
+    sock.on('connect', () => {
+      sock.destroy();
+      session.state.connection.mlflowTunnelOpen = true;
+      broadcastState(session);
+      res.json({ ok: true, state: session.state });
+    });
+    sock.on('error', () => {
+      sock.destroy();
+      res.status(503).json({
+        error: 'No MLflow server detected on 127.0.0.1:5000. Run "mlflow ui --port 5000" or use the built-in mini-chart logger.',
+      });
+    });
+    sock.on('timeout', () => {
+      sock.destroy();
+      res.status(503).json({ error: 'Timed out checking 127.0.0.1:5000.' });
+    });
+    return;
+  }
+
+  session.state.connection.mlflowTunnelOpen = false;
+  broadcastState(session);
+  res.json({ ok: true, state: session.state });
+});
+
+post('/api/cluster/reconnect', requireAuth, async (req, res) => {
+  const session = getCtx(req);
+  if (session.mode === 'ssh') {
+    try {
+      await connectSsh(session);
+    } catch {
+      session.state.connection.sshConnected = false;
+    }
+  } else {
+    await refreshLocalState(session);
+  }
+  broadcastState(session);
+  res.json({ ok: true, state: session.state });
+});
+
+post('/api/cluster/runs/:id/best', requireAuth, async (req, res) => {
+  const session = getCtx(req);
+  const run = session.state.runs.find((r) => r.id === req.params.id);
+  if (!run) {
+    res.status(404).json({ error: 'Run not found' });
+    return;
+  }
+  if (session.mode === 'ssh') {
+    const { recordKey, selected } = req.body ?? {};
+    if (!run.recordKey || !matchesSlurmAction(run.recordKey, recordKey) || typeof selected !== 'boolean') {
+      res.status(409).json({ error: 'Select the current GridHelm job attempt before marking a run.' });
+      return;
+    }
+    try {
+      const result = await callAgent(session, 'run_best', { jobId: run.jobId, recordKey, selected });
+      if (typeof result.isBest !== 'boolean') throw new Error('The cluster did not confirm the best-run selection.');
+      session.annotationRevision = (session.annotationRevision ?? 0) + 1;
+      for (const item of session.state.runs) {
+        if (item.recordKey === recordKey) item.isBest = result.isBest;
+        else if (result.isBest) item.isBest = false;
+      }
+      broadcastState(session);
+      res.json({ ok: true, state: session.state });
+    } catch (error) {
+      res.status(502).json({ error: error instanceof Error ? error.message : 'Could not save the best-run selection.' });
+    }
+    return;
+  }
+  const rootDir = session.mode === 'local' ? session.state.connection.worktreePath : undefined;
+  const bestFile = rootDir ? hubFile(rootDir, 'best_run.json') : undefined;
+  const targetState = bestFile
+    ? readJsonSafe<{ runId: string | null }>(bestFile, { runId: null }).runId !== run.id
+    : !run.isBest;
+  for (const r of session.state.runs) r.isBest = false;
+  run.isBest = targetState;
+  if (bestFile) writeJsonSafe(bestFile, { runId: targetState ? run.id : null });
+  if (targetState) {
+    appendActivityLocal(session, session.state.connection.user, 'marked run best:', `${run.id}`, 'results', run.id);
+  }
+  broadcastState(session);
+  res.json({ ok: true, state: session.state });
+});
+
+post('/api/cluster/runs/:id/note', requireAuth, async (req, res) => {
+  const session = getCtx(req);
+  const { text, recordKey } = req.body ?? {};
+  const run = session.state.runs.find((r) => r.id === req.params.id);
+  if (!run) {
+    res.status(404).json({ error: 'Run not found' });
+    return;
+  }
+  if (typeof text !== 'string' || !text.trim() || text.trim().length > 4000) {
+    res.status(400).json({ error: 'Enter a note of 1 to 4,000 characters.' });
+    return;
+  }
+  const note = {
+    id: 'note-' + Date.now() + '-' + crypto.randomUUID(),
+    author: session.state.connection.user,
+    text: text.trim(),
+    timestamp: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }),
+  };
+  if (session.mode === 'local') {
+    const rootDir = session.state.connection.worktreePath;
+    if (!/^[\w-]+$/.test(run.id)) {
+      res.status(400).json({ error: 'Invalid run ID.' });
+      return;
+    }
+    writeJsonSafe(hubFile(rootDir, 'run-notes/' + run.id + '/' + note.id + '.json'), note);
+    run.notes = loadLocalRunNotes(rootDir, run);
+  } else {
+    if (!run.recordKey || !matchesSlurmAction(run.recordKey, recordKey)) {
+      res.status(409).json({ error: 'Select the current GridHelm job attempt before saving a note.' });
+      return;
+    }
+    try {
+      const result = await callAgent(session, 'run_note', { jobId: run.jobId, recordKey, note });
+      if (!Array.isArray(result.notes)) throw new Error('The cluster did not confirm the saved note.');
+      session.annotationRevision = (session.annotationRevision ?? 0) + 1;
+      const current = session.state.runs.find((item) => item.recordKey === recordKey);
+      if (current) current.notes = result.notes as FileNote[];
+    } catch (error) {
+      res.status(502).json({ error: error instanceof Error ? error.message : 'Could not save the run note.' });
+      return;
+    }
+  }
+  broadcastState(session);
+  res.json({ ok: true, state: session.state });
+});
+
+post('/api/cluster/presence', requireAuth, async (req, res) => {
+  const session = getCtx(req);
+  const { panel, target } = req.body ?? {};
+  const validPanels: PanelId[] = ['code', 'jobs', 'results', 'team'];
+  if (!validPanels.includes(panel) || typeof target !== 'string') {
+    res.status(400).json({ error: 'Invalid presence payload' });
+    return;
+  }
+
+  if (session.mode === 'ssh') {
+    session.focusedJobId = panel === 'jobs' ? /^Job #(\d+)$/.exec(target)?.[1]
+      : panel === 'results' ? /^slurm-(\d+)$/.exec(target)?.[1] : undefined;
+    callAgent(session, 'presence', { user: session.state.connection.user, panel, target }).catch(() => {});
+  } else {
+    updatePresenceFileLocal(session.state.connection.worktreePath, session.state.connection.user, panel, target);
+    session.state.team = loadLocalPresence(session.state.connection.worktreePath);
+  }
+  broadcastState(session);
+  res.json({ ok: true });
+});
+
+post('/api/diagnose', requireAuth, (req, res) => {
+  const session = getCtx(req);
+  const { jobId, question } = req.body ?? {};
+  const job = typeof jobId === 'string' ? session.state.jobs.find((j) => j.id === jobId) : undefined;
+  const query = typeof question === 'string' ? question : '';
+  const result = analyzeSlurmFailure(job, query, session.state.gpus);
+  res.json(result);
+});
+
+async function startServer() {
+  const httpServer = http.createServer(app);
+
+  if (process.env.NODE_ENV !== 'production') {
+    const { createServer: createViteServer } = await import('vite');
+    const vite = await createViteServer({
+      server: {
+        middlewareMode: true,
+        hmr: { server: httpServer },
+      },
+      appType: 'spa',
+    });
+    app.use(vite.middlewares);
+  } else {
+    const distDir = path.resolve(process.cwd(), 'dist');
+    if (fs.existsSync(distDir)) {
+      app.use(express.static(distDir));
+      app.get('*', (_req, res) => {
+        res.sendFile(path.join(distDir, 'index.html'));
+      });
+    }
+  }
+
+  const handleError: express.ErrorRequestHandler = (error, _req, res, next) => {
+    if (res.headersSent) {
+      next(error);
+      return;
+    }
+    const status = error.status === 400 || error.status === 413 ? error.status : 500;
+    res.status(status).json({ error: status === 500 ? 'GridHelm could not complete the request.' : 'Invalid request body.' });
+  };
+  app.use(handleError);
+
+  httpServer.listen(PORT, HOST, () => {
+    console.log(`GridHelm workspace server listening on http://${HOST}:${PORT}`);
+  });
+}
+
+startServer();
