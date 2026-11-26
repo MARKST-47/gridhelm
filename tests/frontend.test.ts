@@ -4,7 +4,16 @@ import { createElement } from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { readActionResponse } from '../src/App';
 import { CodePanel, getLocalFileHandle } from '../src/components/CodePanel';
+import { AgentModal } from '../src/components/AgentModal';
 import type { ClusterState } from '../src/types/cluster';
+
+test('Windows agent upload uses the connection port and jump host', () => {
+  const markup = renderToStaticMarkup(createElement(AgentModal, {
+    open: true, host: 'win.example', user: 'user', windowsWorkspace: true,
+    sshPort: 2222, jumpHost: 'gateway.example', onClose() {},
+  }));
+  assert.match(markup, /scp -P 2222 -J gateway\.example cluster_agent\.py user@win\.example:cluster_agent\.py/);
+});
 
 function folder(
   files: Record<string, FileSystemFileHandle>,

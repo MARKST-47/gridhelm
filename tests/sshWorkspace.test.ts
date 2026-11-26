@@ -1,0 +1,87 @@
+import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import test from 'node:test';
+import { parseSshWorkspace } from '../sshWorkspace.ts';
+import { CLUSTER_AGENT_PY } from '../src/data/agentScript.ts';
+
+test('Windows SSH passes a drive path with spaces and shell characters as data', (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'gridhelm-ssh-'));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const workspace = process.platform === 'win32'
+    ? path.join(root, "Research & tests (100%)")
+    : "C:\\Research & tests (100%)";
+  const project = path.resolve(root, workspace);
+  fs.mkdirSync(project);
+  fs.writeFileSync(path.join(project, 'hello.txt'), 'hello');
+  fs.writeFileSync(path.join(root, 'cluster_agent.py'), CLUSTER_AGENT_PY);
+  const settings = parseSshWorkspace(workspace);
+  assert.ok(settings?.windows);
+  const code = /^python -X utf8 -u -c "([^"]+)"$/.exec(settings.command)?.[1];
+  assert.ok(code);
+  const options = {
+    cwd: root,
+    env: { ...process.env, HOME: root, USERPROFILE: root },
+    input: '{"id":1,"method":"ls"}\n',
+    encoding: 'utf8' as const,
+  };
+  const agent = process.platform === 'win32'
+    ? spawnSync(settings.command, { ...options, shell: true })
+    : spawnSync('python3', ['-X', 'utf8', '-u', '-c', code], options);
+  assert.ifError(agent.error);
+  assert.equal(agent.status, 0, agent.stderr);
+  assert.equal(JSON.parse(agent.stdout).result.entries[0].path, 'hello.txt');
+});
+
+test('Unix SSH keeps the existing launch path and rejects unsafe shell input', () => {
+  assert.equal(parseSshWorkspace('~/research')?.command, 'GRIDHELM_WORKSPACE=~/research python3 ~/bin/cluster_agent.py');
+  assert.equal(parseSshWorkspace('/repo;whoami'), null);
+  assert.equal(parseSshWorkspace('C:relative'), null);
+  assert.equal(parseSshWorkspace('C:/project:stream'), null);
+});
+
+test('editing existing agent files preserves their line endings', (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'gridhelm-newlines-'));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  fs.writeFileSync(path.join(root, 'windows.txt'), 'one\r\ntwo\r\n');
+  fs.writeFileSync(path.join(root, 'unix.txt'), 'one\ntwo\n');
+  const input = ['windows.txt', 'unix.txt'].map((file, id) => JSON.stringify({
+    id, method: 'write_file', params: { path: file, content: 'one\nchanged\n' },
+  })).join('\n') + '\n';
+  const agent = spawnSync(process.platform === 'win32' ? 'python' : 'python3', ['-c', CLUSTER_AGENT_PY], {
+    env: { ...process.env, GRIDHELM_WORKSPACE: root }, input, encoding: 'utf8',
+  });
+  assert.ifError(agent.error);
+  assert.equal(agent.status, 0, agent.stderr);
+  assert.ok(agent.stdout.trim().split('\n').every((line) => JSON.parse(line).result?.ok));
+  assert.equal(fs.readFileSync(path.join(root, 'windows.txt'), 'utf8'), 'one\r\nchanged\r\n');
+  assert.equal(fs.readFileSync(path.join(root, 'unix.txt'), 'utf8'), 'one\nchanged\n');
+});
+
+const windowsSshTarget = process.env.GRIDHELM_TEST_WINDOWS_SSH;
+const windowsWorktree = process.env.GRIDHELM_TEST_WINDOWS_WORKTREE;
+const windowsFile = process.env.GRIDHELM_TEST_WINDOWS_FILE;
+test('a Windows OpenSSH session can start the agent and read a workspace file', {
+  skip: !(windowsSshTarget && windowsWorktree && windowsFile),
+}, () => {
+  const settings = parseSshWorkspace(windowsWorktree!);
+  assert.ok(settings?.windows, 'Use a full Windows drive path');
+  const input = [
+    { id: 1, method: 'ping' },
+    { id: 2, method: 'ls' },
+    { id: 3, method: 'read_file', params: { path: windowsFile } },
+  ].map((request) => JSON.stringify(request)).join('\n') + '\n';
+  const remote = spawnSync('ssh', [
+    '-T', '-o', 'BatchMode=yes', '-o', 'StrictHostKeyChecking=yes', '-o', 'ConnectTimeout=6',
+    '--', windowsSshTarget!, settings.command,
+  ], { input, encoding: 'utf8', timeout: 20_000 });
+  assert.ifError(remote.error);
+  assert.equal(remote.status, 0, remote.stderr);
+  const [ping, listing, file] = remote.stdout.trim().split('\n').map((line) => JSON.parse(line));
+  assert.equal(ping.result?.windowsWorkspace, true, ping.error);
+  assert.equal(ping.result?.protocolVersion, 3);
+  assert.ok(Array.isArray(listing.result?.entries), listing.error);
+  assert.equal(typeof file.result?.content, 'string', file.error);
+});
