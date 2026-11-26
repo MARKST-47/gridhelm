@@ -191,7 +191,9 @@ export interface ConnectionInfo {
   host: string;
   user: string;
   jumpHost?: string;
+  sshPort?: number;
   worktreePath: string;
+  windowsWorkspace?: boolean;
   sshConnected: boolean;
   sshError?: string;
   agentPid: number;

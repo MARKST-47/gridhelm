@@ -13,6 +13,7 @@ import { copyLocalSnapshot, enforceLocalSnapshotBudget, localGitSnapshotCandidat
 import { makeSlurmScript, parseJobRequest } from './slurm.ts';
 import { matchesSlurmAction, observeSlurmQueue, reconcileSlurmState, sameSlurmRecord, schedulerState } from './slurmStatus.ts';
 import { CLUSTER_AGENT_PY } from './src/data/agentScript.ts';
+import { parseSshWorkspace } from './sshWorkspace.ts';
 import type {
   ActivityEvent,
   ClusterConnectionMode,
@@ -63,7 +64,6 @@ app.use(express.json({ limit: '2mb' }));
 
 const SAFE_HOST_RE = /^[a-zA-Z0-9_][a-zA-Z0-9._-]*$/;
 const SAFE_USER_RE = /^[a-zA-Z0-9_][a-zA-Z0-9._-]*$/;
-const SAFE_PATH_RE = /^[a-zA-Z0-9._/~:-]+$/;
 const SAFE_JUMP_RE = /^[a-zA-Z0-9_][a-zA-Z0-9._@-]*$/;
 const SAFE_BRANCH_RE = /^[a-zA-Z0-9_][a-zA-Z0-9._/-]*$/;
 
@@ -140,7 +140,6 @@ interface SessionContext {
   lastActiveAt: number;
   pollTimer: NodeJS.Timeout | null;
   sshArgs?: string[];
-  sshPort?: number;
   sshRefreshPending?: boolean;
   nextQueueRefresh?: number;
   queueRefreshSequence?: number;
@@ -966,12 +965,14 @@ async function refreshSshQueue(session: SessionContext) {
   session.queueRefreshSequence = sequence;
   const isCurrent = () => session.sshProcess === process && session.queueRefreshSequence === sequence;
   const [sqRes, smiRes] = await Promise.all([
-    callAgent(session, 'squeue').catch(() => null),
+    session.state.connection.windowsWorkspace ? null : callAgent(session, 'squeue').catch(() => null),
     callAgent(session, 'nvidia_smi').catch(() => ({ gpus: [] })),
   ]);
   if (!isCurrent()) return;
   const queueObservedAt = Date.now();
-  if (!sqRes?.available || !Array.isArray(sqRes.jobs)) {
+  if (session.state.connection.windowsWorkspace) {
+    session.state.connection.slurmAvailable = false;
+  } else if (!sqRes?.available || !Array.isArray(sqRes.jobs)) {
     session.state.connection.slurmQueue = observeSlurmQueue(session.state.connection.slurmQueue, false, queueObservedAt);
   } else {
     session.state.connection.slurmAvailable = Boolean(sqRes.available);
@@ -1168,8 +1169,8 @@ function connectSsh(session: SessionContext): Promise<void> {
     });
     try {
       const ping = await callAgent(session, 'ping');
-      if (ping.protocolVersion !== 3) {
-        throw new Error('GridHelm needs the current cluster agent. Download it and replace ~/bin/cluster_agent.py.');
+      if (ping.protocolVersion !== 3 || (session.state.connection.windowsWorkspace && ping.windowsWorkspace !== true)) {
+        throw new Error('Download and install the current GridHelm agent for your server.');
       }
       session.state.connection.agentPid = Number(ping.pid) || 0;
       session.state.connection.agentRamMb = Number(ping.ramMb) || 0;
@@ -1588,8 +1589,9 @@ post('/api/auth/login', async (req, res) => {
     res.status(400).json({ error: 'Valid username is required (letters, numbers, ., _, -).' });
     return;
   }
+  const sshWorkspace = mode === 'ssh' && typeof workspacePath === 'string' ? parseSshWorkspace(workspacePath.trim()) : null;
   if (typeof workspacePath !== 'string' || !workspacePath.trim() || workspacePath.includes('\0') ||
-      (mode === 'ssh' && !SAFE_PATH_RE.test(workspacePath.trim())) ||
+      (mode === 'ssh' && !sshWorkspace) ||
       (mode === 'local' && /^[\\/]{2}/.test(workspacePath.trim()))) {
     res.status(400).json({ error: 'Valid workspace path is required.' });
     return;
@@ -1604,8 +1606,8 @@ post('/api/auth/login', async (req, res) => {
       mode,
       host: mode === 'ssh' ? String(host || '') : 'localhost',
       user: cleanUser,
-      jumpHost: jumpHost ? String(jumpHost).trim() : undefined,
       worktreePath: cleanWorkspace,
+      windowsWorkspace: sshWorkspace?.windows,
       sshConnected: true,
       agentPid: process.pid,
       agentRamMb: +(process.memoryUsage().rss / (1024 * 1024)).toFixed(1),
@@ -1701,6 +1703,10 @@ post('/api/auth/login', async (req, res) => {
   }
 
   // SSH Mode
+  if (!sshWorkspace) {
+    res.status(400).json({ error: 'Valid SSH workspace path is required.' });
+    return;
+  }
   if (typeof host !== 'string' || !SAFE_HOST_RE.test(host.trim())) {
     res.status(400).json({ error: 'Valid SSH host is required.' });
     return;
@@ -1724,10 +1730,12 @@ post('/api/auth/login', async (req, res) => {
     '-p', String(cleanPort),
   ];
   if (cleanJump) remoteArgs.push('-J', cleanJump);
-  remoteArgs.push(`${cleanUser}@${cleanHost}`, `GRIDHELM_WORKSPACE=${cleanWorkspace}`, 'python3', '~/bin/cluster_agent.py');
+  remoteArgs.push(`${cleanUser}@${cleanHost}`, sshWorkspace.command);
 
   session.sshArgs = remoteArgs;
-  session.sshPort = cleanPort;
+  session.state.connection.host = cleanHost;
+  session.state.connection.sshPort = cleanPort;
+  session.state.connection.jumpHost = cleanJump;
   try {
     await connectSsh(session);
     session.pollTimer = setInterval(() => void pollSsh(session), 2000);
@@ -1737,7 +1745,7 @@ post('/api/auth/login', async (req, res) => {
     closeSshProcesses(session);
     const msg = err instanceof Error ? err.message : 'Unable to connect via SSH';
     res.status(502).json({
-      error: `${msg}. Ensure key-based SSH access works to ${cleanUser}@${cleanHost} and ~/bin/cluster_agent.py is installed.`,
+      error: `${msg}. Ensure key-based SSH access works to ${cleanUser}@${cleanHost} and the agent is installed at ${sshWorkspace.agentPath}.`,
     });
   }
 });
@@ -2177,6 +2185,10 @@ post('/api/cluster/presets/save', requireAuth, (req, res) => {
 
 post('/api/cluster/jobs/submit', requireAuth, async (req, res) => {
   const session = getCtx(req);
+  if (session.state.connection.windowsWorkspace) {
+    res.status(409).json({ error: 'Job submission requires Slurm and is unavailable over Windows SSH.' });
+    return;
+  }
   let request;
   try {
     request = parseJobRequest(req.body ?? {});
@@ -2578,7 +2590,7 @@ post('/api/cluster/mlflow/tunnel', requireAuth, (req, res) => {
 
   if (session.mode === 'ssh') {
     if (nextOpen && !session.mlflowForwardProcess) {
-      const args = ['-N', '-o', 'BatchMode=yes', '-o', 'ExitOnForwardFailure=yes', '-p', String(session.sshPort ?? 22),
+      const args = ['-N', '-o', 'BatchMode=yes', '-o', 'ExitOnForwardFailure=yes', '-p', String(session.state.connection.sshPort ?? 22),
         '-L', '127.0.0.1:5000:127.0.0.1:5000'];
       if (session.state.connection.jumpHost) args.push('-J', session.state.connection.jumpHost);
       args.push(`${session.state.connection.user}@${session.state.connection.host}`);

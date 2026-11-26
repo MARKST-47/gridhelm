@@ -7,13 +7,18 @@ interface AgentModalProps {
   open: boolean;
   host: string;
   user: string;
+  sshPort?: number;
+  jumpHost?: string;
+  windowsWorkspace?: boolean;
   onClose: () => void;
 }
 
-export function AgentModal({ open, host, user, onClose }: AgentModalProps) {
+export function AgentModal({ open, host, user, sshPort = 22, jumpHost, windowsWorkspace, onClose }: AgentModalProps) {
   const [copied, setCopied] = useState(false);
 
-  const sshCommand = `ssh -o ServerAliveInterval=30 -L 5000:127.0.0.1:5000 ${user}@${host} "GRIDHELM_WORKSPACE=~/project/workspaces/${user} python3 ~/bin/cluster_agent.py"`;
+  const sshCommand = windowsWorkspace
+    ? `scp${sshPort === 22 ? '' : ` -P ${sshPort}`}${jumpHost ? ` -J ${jumpHost}` : ''} cluster_agent.py ${user}@${host}:cluster_agent.py`
+    : `ssh -o ServerAliveInterval=30 -L 5000:127.0.0.1:5000 ${user}@${host} "GRIDHELM_WORKSPACE=~/project/workspaces/${user} python3 ~/bin/cluster_agent.py"`;
 
   const copyCommand = async () => {
     try {
@@ -59,7 +64,7 @@ export function AgentModal({ open, host, user, onClose }: AgentModalProps) {
             <div className="p-6 space-y-4 max-h-[80vh] overflow-y-auto">
               <div className="space-y-1.5">
                 <span className="text-xs font-medium text-slate-700 dark:text-slate-300">
-                  Single Reused SSH Tunnel + Agent Launch
+                  {windowsWorkspace ? 'Upload the downloaded agent from its folder' : 'Single Reused SSH Tunnel + Agent Launch'}
                 </span>
                 <div className="flex items-center gap-2">
                   <code className="flex-1 px-3 py-2 rounded-lg bg-slate-950 text-slate-100 text-xs font-mono overflow-x-auto border border-slate-800">

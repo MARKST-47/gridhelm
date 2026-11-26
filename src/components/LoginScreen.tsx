@@ -170,11 +170,14 @@ export function LoginScreen({ theme, onToggleTheme, onAuthenticated }: LoginScre
                     type="text"
                     value={workspacePath}
                     onChange={(e) => setWorkspacePath(e.target.value)}
-                    placeholder="~/project/workspaces/me"
+                    placeholder={'~/projects/my-project or C:\\Users\\you\\my-project'}
                     required
                     className="w-full px-3 py-2 text-sm font-mono rounded-lg bg-white/80 dark:bg-white/[0.05] border border-slate-900/10 dark:border-white/10 focus:outline-none focus:ring-2 focus:ring-blue-500/45"
                   />
                 </label>
+                <p className="text-xs text-slate-500 dark:text-slate-400">
+                  For Windows SSH, use the full drive path and copy the agent into your Windows home folder.
+                </p>
 
                 <div className="flex items-center justify-between text-xs pt-0.5">
                   <button

@@ -32,6 +32,12 @@ if os.name == "posix":
     import fcntl
 
 
+def invalid_windows_name(name):
+    if hasattr(os.path, "isreserved"):
+        return os.path.isreserved(name)
+    return ":" in name or name.endswith((".", " ")) or Path(name).is_reserved()
+
+
 def run_cmd(args, cwd=None, timeout=15, trim=True):
     try:
         proc = subprocess.run(
@@ -49,15 +55,25 @@ def run_cmd(args, cwd=None, timeout=15, trim=True):
 
 def resolve_safe_path(rel_path: str, internal=False) -> Path:
     relative = Path(rel_path)
-    if relative.is_absolute() or ".." in relative.parts:
+    if relative.anchor or ".." in relative.parts:
         raise ValueError("Invalid workspace path")
     target = WORKSPACE_ROOT
     for part in relative.parts:
-        if not internal and part in {".git", ".hub"}:
+        if not internal and part.lower() in {".git", ".hub"}:
             raise ValueError("Workspace metadata is private")
+        if os.name == "nt" and invalid_windows_name(part):
+            raise ValueError("Invalid Windows workspace path")
         target = target / part
-        if target.is_symlink():
-            raise ValueError("Workspace symbolic links are not supported")
+        try:
+            info = target.lstat()
+        except FileNotFoundError:
+            continue
+        if stat.S_ISLNK(info.st_mode) or (
+            os.name == "nt" and info.st_file_attributes & stat.FILE_ATTRIBUTE_REPARSE_POINT
+        ):
+            raise ValueError("Workspace links are not supported")
+        if os.name == "nt" and not internal and target.resolve().name.lower() in {".git", ".hub"}:
+            raise ValueError("Workspace metadata is private")
     return target
 
 
@@ -77,15 +93,17 @@ def list_folder(rel_path="."):
     entries = []
     skip = {".git", "__pycache__", "checkpoints", ".venv", ".hub", "node_modules"}
     for entry in sorted(os.scandir(target), key=lambda e: (not e.is_dir(), e.name)):
-        if entry.name in skip or entry.is_symlink():
+        if entry.name.lower() in skip or entry.is_symlink():
             continue
-        stat = entry.stat(follow_symlinks=False)
+        info = entry.stat(follow_symlinks=False)
+        if os.name == "nt" and info.st_file_attributes & stat.FILE_ATTRIBUTE_REPARSE_POINT:
+            continue
         entries.append({
             "name": entry.name,
             "path": os.path.relpath(entry.path, WORKSPACE_ROOT).replace("\\\\", "/"),
             "isDir": entry.is_dir(),
-            "mtimeMs": int(stat.st_mtime * 1000),
-            "sizeBytes": stat.st_size,
+            "mtimeMs": int(info.st_mtime * 1000),
+            "sizeBytes": info.st_size,
         })
     return entries
 
@@ -134,8 +152,14 @@ def write_file(rel_path: str, content: str, expected_mtime_ms=None, create_only=
             else:
                 conflict["serverContent"] = data.decode("utf-8", errors="replace")
             return conflict
+    if not create_only and ("\\n" in content or "\\r" in content) and target.is_file():
+        # The editor normalizes newlines. Keep the convention used on disk.
+        with target.open("rb") as existing:
+            ending = re.search(br"\\r\\n|\\n|\\r", existing.read(INLINE_FILE_MAX_BYTES))
+        if ending:
+            content = re.sub(r"\\r\\n|\\n|\\r", ending.group().decode("ascii"), content)
     target.parent.mkdir(parents=True, exist_ok=True)
-    with target.open("x" if create_only else "w", encoding="utf-8") as output:
+    with target.open("x" if create_only else "w", encoding="utf-8", newline="") as output:
         output.write(content)
     stat = target.stat()
     return {"ok": True, "mtimeMs": int(stat.st_mtime * 1000), "sizeBytes": stat.st_size}
@@ -1010,6 +1034,7 @@ def handle_request(req):
         return {
             "ok": True,
             "protocolVersion": 3,
+            "windowsWorkspace": os.name == "nt",
             "pid": os.getpid(),
             "ramMb": get_rss_mb(),
             "cwd": str(WORKSPACE_ROOT),

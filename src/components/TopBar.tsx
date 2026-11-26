@@ -4,7 +4,7 @@ import type { PanelId } from '../types/cluster';
 interface TopBarProps {
   activePanel: PanelId;
   onSelectPanel: (panel: PanelId) => void;
-  onOpenSubmit: () => void;
+  onOpenSubmit?: () => void;
   onToggleMobileMenu: () => void;
 }
 
@@ -70,7 +70,7 @@ export function TopBar({
       </nav>
 
       {/* Zone 3: 1 primary CTA button */}
-      <div className="flex items-center shrink-0">
+      {onOpenSubmit && <div className="flex items-center shrink-0">
         <button
           type="button"
           onClick={onOpenSubmit}
@@ -79,7 +79,7 @@ export function TopBar({
           <Play className="w-3.5 h-3.5 fill-current" />
           <span>Submit Job</span>
         </button>
-      </div>
+      </div>}
     </header>
   );
 }

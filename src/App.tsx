@@ -299,7 +299,7 @@ export default function App() {
       <TopBar
         activePanel={activePanel}
         onSelectPanel={handleSelectPanel}
-        onOpenSubmit={() => {
+        onOpenSubmit={state.connection.windowsWorkspace ? undefined : () => {
           setCloneSourceJob(null);
           setPartitionPreset(null);
           setSubmitModalOpen(true);
@@ -555,7 +555,9 @@ export default function App() {
       {/* Cluster Agent Script Modal */}
       {agentModalOpen && (
         <Suspense fallback={<p role="status" className="fixed bottom-5 right-5">Loading cluster agent…</p>}>
-          <AgentModal open host={state.connection.host} user={state.connection.user} onClose={() => setAgentModalOpen(false)} />
+          <AgentModal open host={state.connection.host} user={state.connection.user}
+            sshPort={state.connection.sshPort} jumpHost={state.connection.jumpHost}
+            windowsWorkspace={state.connection.windowsWorkspace} onClose={() => setAgentModalOpen(false)} />
         </Suspense>
       )}
 

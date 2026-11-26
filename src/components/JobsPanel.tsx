@@ -138,7 +138,8 @@ export function JobsPanel({
   const [diagnosisError, setDiagnosisError] = useState<string | null>(null);
 
   const logEndRef = useRef<HTMLDivElement | null>(null);
-  const isCluster = state.connection.mode === 'ssh';
+  const windowsWorkspace = state.connection.windowsWorkspace;
+  const isCluster = state.connection.mode === 'ssh' && !windowsWorkspace;
   const queueHealth = state.connection.slurmQueue;
   const queueIsFresh = !isCluster || queueHealth?.status === 'fresh';
 
@@ -247,7 +248,7 @@ export function JobsPanel({
         <div className="px-4 py-3">
           <div className="text-xs text-slate-500 dark:text-slate-400">Scheduler</div>
           <div className="text-xs font-mono font-semibold text-slate-950 dark:text-white mt-1.5 truncate">
-            {isCluster || state.connection.slurmAvailable ? 'SLURM' : 'Local Python Runner'}
+            {windowsWorkspace ? 'Unavailable' : isCluster || state.connection.slurmAvailable ? 'SLURM' : 'Local Python Runner'}
           </div>
         </div>
       </div>
@@ -341,7 +342,7 @@ export function JobsPanel({
                         {partition} · {devices[0].model}
                       </p>
                     </div>
-                    {freeOnNode > 0 && (
+                    {!windowsWorkspace && freeOnNode > 0 && (
                       <button
                         type="button"
                         onClick={() => onLaunchOnPartition(partition)}
@@ -515,7 +516,7 @@ export function JobsPanel({
                   {filteredJobs.length === 0 && (
                     <tr>
                       <td colSpan={7} className="py-10 text-center text-xs text-slate-500 dark:text-slate-400">
-                        No jobs in queue yet. Click Submit Job in the header to freeze a code snapshot and run a script.
+                        {windowsWorkspace ? 'Job submission requires a Slurm cluster.' : 'No jobs in queue yet. Click Submit Job in the header to freeze a code snapshot and run a script.'}
                       </td>
                     </tr>
                   )}
