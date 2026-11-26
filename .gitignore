@@ -1,0 +1,37 @@
+# Dependencies and build output
+node_modules/
+build/
+dist/
+coverage/
+/server.js
+*.tsbuildinfo
+
+# Local configuration and credentials
+.env*
+!.env.example
+.ssh/
+.aws/
+*.key
+*.pem
+*.p12
+*.pfx
+.git-credentials
+
+# Workspace state and job output
+.hub/
+.mlflow/
+.venv/
+__pycache__/
+*.pyc
+*.log
+slurm-*.out
+
+# Local tooling and OS files
+/AGENTS.md
+/.agents/
+/.codex/
+/.claude/
+/CLAUDE.local.md
+/.codebase-memory/
+.DS_Store
+Thumbs.db
