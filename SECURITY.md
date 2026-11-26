@@ -17,6 +17,5 @@ with older versions. Use the current agent from the [setup guide](README.md#conn
 - File saves check for changes, but concurrent edits can still race.
 - Local cancellation stops the tracked Python process. Descendant processes can
   keep running.
-- The production app has no Content Security Policy yet.
 - Live Slurm and two-user shared-storage behavior still need verification on
   the target cluster.

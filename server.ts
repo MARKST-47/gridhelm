@@ -42,6 +42,17 @@ const app = express();
 const PORT = 3000;
 const HOST = '127.0.0.1';
 const MAX_EDITOR_BYTES = 2 * 1024 * 1024;
+const PRODUCTION_CSP = [
+  "default-src 'none'",
+  "script-src 'self'",
+  "style-src 'self' 'unsafe-inline' https://fonts.googleapis.com",
+  "font-src 'self' https://fonts.gstatic.com",
+  "img-src 'self' data:",
+  "connect-src 'self'",
+  "base-uri 'none'",
+  "form-action 'self'",
+  "frame-ancestors 'none'",
+].join('; ');
 const post = (route: string, ...handlers: express.RequestHandler[]) => app.post(route, ...handlers.map(
   (handler): express.RequestHandler => (req, res, next) => {
     Promise.resolve(handler(req, res, next)).catch(next);
@@ -57,6 +68,7 @@ app.use((req, res, next) => {
   res.setHeader('X-Content-Type-Options', 'nosniff');
   res.setHeader('X-Frame-Options', 'DENY');
   res.setHeader('Referrer-Policy', 'no-referrer');
+  if (process.env.NODE_ENV === 'production') res.setHeader('Content-Security-Policy', PRODUCTION_CSP);
   if (req.path.startsWith('/api/')) res.setHeader('Cache-Control', 'no-store');
   next();
 });
