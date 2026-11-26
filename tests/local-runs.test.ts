@@ -91,6 +91,26 @@ async function waitForJob(token: string, id: string): Promise<SlurmJob> {
   throw new Error('Job did not finish');
 }
 
+test('production protects workspace requests and sets a browser script policy', { timeout: 15000 }, async (t) => {
+  const { workspace } = await startServer(t);
+  const token = await login(workspace);
+  const url = origin + '/api/cluster/state';
+  const headers = { Authorization: 'Bearer ' + token };
+  assert.equal((await fetch(url)).status, 401);
+  assert.equal((await fetch(url, { headers: { ...headers, Origin: 'https://example.invalid' } })).status, 403);
+
+  const response = await fetch(url, { headers });
+  assert.equal(response.status, 200);
+  assert.equal(response.headers.get('cache-control'), 'no-store');
+  const policy = response.headers.get('content-security-policy')?.split('; ');
+  assert.ok(policy);
+  assert.ok(policy.includes("script-src 'self'"));
+  assert.ok(policy.includes("frame-ancestors 'none'"));
+
+  await request('/api/auth/logout', token, {});
+  assert.equal((await fetch(url, { headers })).status, 401);
+});
+
 test('a local Python startup failure leaves the server and failure record available', { timeout: 15000 }, async (t) => {
   const { workspace } = await startServer(t, { restrictPath: true });
   await fs.writeFile(path.join(workspace, 'train.py'), 'print("training")\n');

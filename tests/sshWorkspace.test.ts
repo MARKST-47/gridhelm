@@ -60,6 +60,30 @@ test('editing existing agent files preserves their line endings', (t) => {
   assert.equal(fs.readFileSync(path.join(root, 'unix.txt'), 'utf8'), 'one\nchanged\n');
 });
 
+test('the agent hides private metadata and refuses linked directories', (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'gridhelm-file-boundary-'));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const workspace = path.join(root, 'project');
+  const other = path.join(root, 'other');
+  fs.mkdirSync(path.join(workspace, '.hub'), { recursive: true });
+  fs.mkdirSync(other);
+  fs.symlinkSync(other, path.join(workspace, 'linked'), 'junction');
+  const input = [
+    { id: 1, method: 'ls' },
+    { id: 2, method: 'ls', params: { path: 'linked' } },
+    { id: 3, method: 'ls', params: { path: '.hub' } },
+  ].map((request) => JSON.stringify(request)).join('\n') + '\n';
+  const agent = spawnSync(process.platform === 'win32' ? 'python' : 'python3', ['-c', CLUSTER_AGENT_PY], {
+    env: { ...process.env, GRIDHELM_WORKSPACE: workspace }, input, encoding: 'utf8',
+  });
+  assert.ifError(agent.error);
+  assert.equal(agent.status, 0, agent.stderr);
+  const [listing, linked, metadata] = agent.stdout.trim().split('\n').map((line) => JSON.parse(line));
+  assert.deepEqual(listing.result?.entries, []);
+  assert.match(linked.error, /links are not supported/);
+  assert.match(metadata.error, /metadata is private/);
+});
+
 const windowsSshTarget = process.env.GRIDHELM_TEST_WINDOWS_SSH;
 const windowsWorktree = process.env.GRIDHELM_TEST_WINDOWS_WORKTREE;
 const windowsFile = process.env.GRIDHELM_TEST_WINDOWS_FILE;
