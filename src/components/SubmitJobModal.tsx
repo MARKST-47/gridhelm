@@ -1,0 +1,305 @@
+import { useEffect, useState } from 'react';
+import { motion, AnimatePresence } from 'motion/react';
+import { BookmarkPlus, Play, ShieldCheck, X } from 'lucide-react';
+import type { JobPreset, SlurmJob } from '../types/cluster';
+import { makeSlurmScript, parseJobRequest } from '../../slurm';
+
+interface SubmitJobModalProps {
+  open: boolean;
+  presets: JobPreset[];
+  scripts: string[];
+  currentBranch: string;
+  dirtyCount: number;
+  initialClone?: SlurmJob | null;
+  initialPartition?: string | null;
+  onClose: () => void;
+  onSavePreset: (preset: Omit<JobPreset, 'id'>) => Promise<void>;
+  onSubmit: (payload: {
+    name: string;
+    script: string;
+    partition: string;
+    gpus: number;
+    memoryGb: number;
+    timeLimit: string;
+    customSlurm?: string;
+  }) => Promise<void>;
+}
+
+export function SubmitJobModal({
+  open,
+  presets,
+  scripts,
+  currentBranch,
+  dirtyCount,
+  initialClone,
+  initialPartition,
+  onClose,
+  onSavePreset,
+  onSubmit,
+}: SubmitJobModalProps) {
+  const [name, setName] = useState(initialClone ? `${initialClone.name}-v2` : 'train-run');
+  const [script, setScript] = useState(initialClone?.script || scripts[0] || 'train.py');
+  const [partition, setPartition] = useState(initialPartition || initialClone?.partition || 'gpu-a100');
+  const [gpus, setGpus] = useState(initialClone?.gpus || 1);
+  const [memoryGb, setMemoryGb] = useState(initialClone?.memoryGb || 64);
+  const [timeLimit, setTimeLimit] = useState(initialClone?.timeLimit || '04:00:00');
+  const [customSlurm, setCustomSlurm] = useState('');
+  const [scriptEditedManually, setScriptEditedManually] = useState(false);
+  const [submitting, setSubmitting] = useState(false);
+  const [savingPreset, setSavingPreset] = useState(false);
+
+  useEffect(() => {
+    if (scriptEditedManually) return;
+    try {
+      setCustomSlurm(makeSlurmScript(parseJobRequest({ name, script, partition, gpus, memoryGb, timeLimit })));
+    } catch {
+      setCustomSlurm('');
+    }
+  }, [name, partition, gpus, memoryGb, timeLimit, script, scriptEditedManually]);
+
+  const applyPreset = (p: JobPreset) => {
+    setScriptEditedManually(false);
+    setScript(p.script);
+    setPartition(p.partition);
+    setGpus(p.gpus);
+    setMemoryGb(p.memoryGb);
+    setTimeLimit(p.timeLimit);
+  };
+
+  const handleSavePreset = async () => {
+    setSavingPreset(true);
+    try {
+      await onSavePreset({
+        name: `${gpus} GPU · ${timeLimit.slice(0, 2)}h ${partition === 'gpu-h100' ? 'H100' : 'A100'}`,
+        script,
+        partition,
+        gpus,
+        gpuType: partition === 'gpu-h100' ? 'H100-80GB' : 'A100-80GB',
+        memoryGb,
+        timeLimit,
+      });
+    } finally {
+      setSavingPreset(false);
+    }
+  };
+
+  const handleSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!name.trim() || !script.trim()) return;
+    setSubmitting(true);
+    try {
+      await onSubmit({
+        name: name.trim(),
+        script: script.trim(),
+        partition,
+        gpus,
+        memoryGb,
+        timeLimit,
+        customSlurm: scriptEditedManually ? customSlurm : undefined,
+      });
+      onClose();
+    } finally {
+      setSubmitting(false);
+    }
+  };
+
+  return (
+    <AnimatePresence>
+      {open && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center p-4">
+          <motion.div
+            initial={{ opacity: 0 }}
+            animate={{ opacity: 1 }}
+            exit={{ opacity: 0 }}
+            transition={{ duration: 0.16 }}
+            onClick={onClose}
+            className="fixed inset-0 bg-slate-950/45 backdrop-blur-sm"
+          />
+          <motion.div
+            initial={{ opacity: 0, scale: 0.97, y: 8 }}
+            animate={{ opacity: 1, scale: 1, y: 0 }}
+            exit={{ opacity: 0, scale: 0.97, y: 8 }}
+            transition={{ duration: 0.2, ease: [0.16, 1, 0.3, 1] }}
+            className="relative z-10 w-full max-w-2xl glass-surface rounded-2xl overflow-hidden"
+          >
+            <div className="flex items-center justify-between px-6 py-4 border-b border-slate-900/[0.08] dark:border-white/[0.08]">
+              <div>
+                <h2 className="font-display text-base font-semibold text-slate-950 dark:text-white">
+                  Submit Job
+                </h2>
+                <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
+                  Branch {currentBranch} · {dirtyCount > 0 ? `${dirtyCount} uncommitted edits will be frozen into snapshot` : 'Clean HEAD snapshot'}
+                </p>
+              </div>
+              <button type="button" onClick={onClose} className="glass-btn p-2 cursor-pointer" aria-label="Close modal">
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <form onSubmit={handleSubmit} className="p-6 space-y-5 max-h-[80vh] overflow-y-auto">
+              {/* Saved Presets */}
+              <div className="space-y-2">
+                <div className="flex items-center justify-between">
+                  <span className="text-xs font-medium text-slate-500 dark:text-slate-400">Saved Presets</span>
+                  <button
+                    type="button"
+                    onClick={handleSavePreset}
+                    disabled={savingPreset}
+                    className="inline-flex items-center gap-1 text-xs font-medium text-blue-600 dark:text-blue-400 hover:underline cursor-pointer"
+                  >
+                    <BookmarkPlus className="w-3.5 h-3.5" />
+                    <span>{savingPreset ? 'Saving...' : 'Save Current as Preset'}</span>
+                  </button>
+                </div>
+                <div className="flex flex-wrap gap-2">
+                  {presets.map((p) => (
+                    <button
+                      key={p.id}
+                      type="button"
+                      onClick={() => applyPreset(p)}
+                      className="glass-btn px-3 py-1.5 text-xs cursor-pointer"
+                    >
+                      {p.name}
+                    </button>
+                  ))}
+                </div>
+              </div>
+
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+                <label className="block space-y-1.5">
+                  <span className="text-xs font-medium text-slate-700 dark:text-slate-300">Job Name</span>
+                  <input
+                    type="text"
+                    value={name}
+                    onChange={(e) => setName(e.target.value)}
+                    required
+                    className="w-full px-3 py-2 text-sm rounded-lg bg-white/80 dark:bg-white/[0.05] border border-slate-900/10 dark:border-white/10 focus:outline-none focus:ring-2 focus:ring-blue-500/50"
+                  />
+                </label>
+
+                <label className="block space-y-1.5">
+                  <span className="text-xs font-medium text-slate-700 dark:text-slate-300">Entry Script</span>
+                  <input
+                    type="text"
+                    list="gridhelm-script-list"
+                    value={script}
+                    onChange={(e) => setScript(e.target.value)}
+                    required
+                    placeholder="train.py"
+                    className="w-full px-3 py-2 text-sm font-mono rounded-lg bg-white/80 dark:bg-white/[0.05] border border-slate-900/10 dark:border-white/10 focus:outline-none focus:ring-2 focus:ring-blue-500/50"
+                  />
+                  <datalist id="gridhelm-script-list">
+                    {scripts.map((s) => (
+                      <option key={s} value={s} />
+                    ))}
+                  </datalist>
+                </label>
+
+                <label className="block space-y-1.5">
+                  <span className="text-xs font-medium text-slate-700 dark:text-slate-300">Partition</span>
+                  <input
+                    list="slurm-partitions"
+                    value={partition}
+                    onChange={(e) => setPartition(e.target.value)}
+                    className="w-full px-3 py-2 text-sm rounded-lg bg-white/80 dark:bg-[#161D2B] border border-slate-900/10 dark:border-white/10 focus:outline-none focus:ring-2 focus:ring-blue-500/50"
+                  />
+                  <datalist id="slurm-partitions">
+                    <option value="gpu-a100">gpu-a100 (NVIDIA A100 80GB)</option>
+                    <option value="gpu-h100">gpu-h100 (NVIDIA H100 80GB)</option>
+                  </datalist>
+                </label>
+
+                <div className="grid grid-cols-3 gap-2">
+                  <label className="block space-y-1.5">
+                    <span className="text-xs font-medium text-slate-700 dark:text-slate-300">GPUs</span>
+                    <select
+                      value={gpus}
+                      onChange={(e) => setGpus(Number(e.target.value))}
+                      className="w-full px-2.5 py-2 text-sm font-mono rounded-lg bg-white/80 dark:bg-[#161D2B] border border-slate-900/10 dark:border-white/10 focus:outline-none focus:ring-2 focus:ring-blue-500/50"
+                    >
+                      {[1, 2, 4, 8].map((n) => (
+                        <option key={n} value={n}>
+                          {n}x
+                        </option>
+                      ))}
+                    </select>
+                  </label>
+                  <label className="block space-y-1.5">
+                    <span className="text-xs font-medium text-slate-700 dark:text-slate-300">RAM</span>
+                    <select
+                      value={memoryGb}
+                      onChange={(e) => setMemoryGb(Number(e.target.value))}
+                      className="w-full px-2.5 py-2 text-sm font-mono rounded-lg bg-white/80 dark:bg-[#161D2B] border border-slate-900/10 dark:border-white/10 focus:outline-none focus:ring-2 focus:ring-blue-500/50"
+                    >
+                      {[32, 64, 128, 256, 512].map((m) => (
+                        <option key={m} value={m}>
+                          {m}G
+                        </option>
+                      ))}
+                    </select>
+                  </label>
+                  <label className="block space-y-1.5">
+                    <span className="text-xs font-medium text-slate-700 dark:text-slate-300">Time</span>
+                    <input
+                      type="text"
+                      value={timeLimit}
+                      onChange={(e) => setTimeLimit(e.target.value)}
+                      className="w-full px-2.5 py-2 text-sm font-mono rounded-lg bg-white/80 dark:bg-white/[0.05] border border-slate-900/10 dark:border-white/10 focus:outline-none focus:ring-2 focus:ring-blue-500/50"
+                    />
+                  </label>
+                </div>
+              </div>
+
+              <div className="space-y-1.5">
+                <div className="flex items-center justify-between">
+                  <span className="text-xs font-medium text-slate-700 dark:text-slate-300">
+                    Generated SLURM Script (Editable)
+                  </span>
+                  {scriptEditedManually && (
+                    <button
+                      type="button"
+                      onClick={() => setScriptEditedManually(false)}
+                      className="text-[11px] text-blue-600 dark:text-blue-400 hover:underline cursor-pointer"
+                    >
+                      Reset to generated
+                    </button>
+                  )}
+                </div>
+                <textarea
+                  value={customSlurm}
+                  onChange={(e) => {
+                    setScriptEditedManually(true);
+                    setCustomSlurm(e.target.value);
+                  }}
+                  rows={8}
+                  spellCheck={false}
+                  className="w-full p-3.5 rounded-xl bg-slate-950 text-slate-100 text-xs font-mono leading-relaxed border border-slate-800 focus:outline-none focus:ring-2 focus:ring-blue-500/40"
+                />
+              </div>
+
+              <div className="flex flex-wrap items-center justify-between gap-3 pt-2 border-t border-slate-900/[0.08] dark:border-white/[0.08]">
+                <div className="flex items-center gap-2 text-xs text-slate-500 dark:text-slate-400">
+                  <ShieldCheck className="w-4 h-4 text-emerald-600 dark:text-emerald-400 shrink-0" />
+                  <span>Auto-creates immutable code snapshot &amp; MLflow job tags</span>
+                </div>
+                <div className="flex items-center gap-2">
+                  <button type="button" onClick={onClose} className="glass-btn px-4 py-2 text-xs cursor-pointer">
+                    Cancel
+                  </button>
+                  <button
+                    type="submit"
+                    disabled={submitting}
+                    className="glass-btn-primary px-4 py-2 text-xs cursor-pointer disabled:opacity-60"
+                  >
+                    <Play className="w-3.5 h-3.5 fill-current" />
+                    <span>{submitting ? 'Submitting...' : 'Submit Snapshot & Run'}</span>
+                  </button>
+                </div>
+              </div>
+            </form>
+          </motion.div>
+        </div>
+      )}
+    </AnimatePresence>
+  );
+}

@@ -1,0 +1,932 @@
+import { useEffect, useMemo, useRef, useState } from 'react';
+import {
+  AlertTriangle,
+  ArrowUp,
+  Check,
+  Copy,
+  FileCode2,
+  FilePlus2,
+  Folder,
+  FolderSync,
+  GitBranch,
+  GitCommitHorizontal,
+  GitPullRequest,
+  Laptop,
+  MessageSquarePlus,
+  Plus,
+  RefreshCw,
+  Save,
+  Upload,
+} from 'lucide-react';
+import type { ClusterState, EditMode } from '../types/cluster';
+
+interface CodePanelProps {
+  state: ClusterState;
+  currentDir: string;
+  inspectedSnapshotId: string | null;
+  onClearInspectedSnapshot: () => void;
+  onOpenFolder: (dirPath: string) => Promise<void>;
+  onSelectFile: (path: string) => Promise<void>;
+  onCreateFile: (path: string) => Promise<void>;
+  onSaveFile: (
+    path: string,
+    content: string,
+    expectedMtimeMs?: number,
+    force?: boolean
+  ) => Promise<{ conflict?: boolean; serverContent?: string; savedMtimeMs?: number }>;
+  onAddFileNote: (path: string, text: string) => Promise<void>;
+  onResolveConflict: (path: string, resolution: 'current' | 'incoming' | 'both') => Promise<void>;
+  onSwitchBranch: (branch: string, create?: boolean) => Promise<void>;
+  onSwitchMode: (mode: EditMode) => Promise<void>;
+  onCommit: (message: string, paths: string[]) => Promise<boolean>;
+  onPullIncoming: () => Promise<void>;
+  onPush: () => Promise<void>;
+  onCopyShareLink: (url: string) => void;
+}
+
+type CodeViewMode = 'editor' | 'diff' | 'merge';
+
+export async function getLocalFileHandle(
+  root: FileSystemDirectoryHandle,
+  path: string,
+): Promise<FileSystemFileHandle | null> {
+  const parts = path.split('/');
+  const filename = parts.pop();
+  if (!filename) return null;
+  let directory = root;
+  try {
+    for (const part of parts) directory = await directory.getDirectoryHandle(part);
+    return await directory.getFileHandle(filename);
+  } catch {
+    return null;
+  }
+}
+
+export function CodePanel({
+  state,
+  currentDir,
+  inspectedSnapshotId,
+  onClearInspectedSnapshot,
+  onOpenFolder,
+  onSelectFile,
+  onCreateFile,
+  onSaveFile,
+  onAddFileNote,
+  onResolveConflict,
+  onSwitchBranch,
+  onSwitchMode,
+  onCommit,
+  onPullIncoming,
+  onPush,
+  onCopyShareLink,
+}: CodePanelProps) {
+  const activeFile = state.activeFile;
+
+  const [draft, setDraft] = useState(activeFile?.content || '');
+  const [openedMtimeMs, setOpenedMtimeMs] = useState(activeFile?.modifiedAtMs || 0);
+  const [saveConflict, setSaveConflict] = useState<string | null>(null);
+  const [viewMode, setViewMode] = useState<CodeViewMode>(
+    activeFile?.hasConflict ? 'merge' : 'editor'
+  );
+  const [commitMsg, setCommitMsg] = useState('');
+  const [commitPaths, setCommitPaths] = useState<string[]>([]);
+  const [committing, setCommitting] = useState(false);
+  const [fileNoteDraft, setFileNoteDraft] = useState('');
+  const [saving, setSaving] = useState(false);
+  const [showIncomingDiff, setShowIncomingDiff] = useState(false);
+  const [creatingFile, setCreatingFile] = useState(false);
+  const [newFileName, setNewFileName] = useState('');
+  const [creatingBranch, setCreatingBranch] = useState(false);
+  const [newBranchName, setNewBranchName] = useState('');
+  const [localFolder, setLocalFolder] = useState<{
+    handle: FileSystemDirectoryHandle;
+    mtimes: Map<string, { local: number; remote: number }>;
+  } | null>(null);
+  const localFolderName = localFolder?.handle.name ?? null;
+  const [localSyncStatus, setLocalSyncStatus] = useState<string | null>(null);
+
+  const syncBusyRef = useRef(false);
+  const currentSyncRef = useRef({ entries: state.entries, onSaveFile });
+  const loadedFile = useRef<{ path: string; content: string } | null>(null);
+
+  useEffect(() => {
+    setCommitPaths([]);
+  }, [state.currentBranch, state.connection.host, state.connection.worktreePath]);
+
+  useEffect(() => {
+    setCommitPaths((paths) => {
+      const remaining = paths.filter((path) => state.dirtyPaths.includes(path));
+      return remaining.length === paths.length ? paths : remaining;
+    });
+  }, [state.dirtyPaths]);
+
+  useEffect(() => {
+    currentSyncRef.current = { entries: state.entries, onSaveFile };
+  }, [state.entries, onSaveFile]);
+
+  useEffect(() => {
+    const currentContent = activeFile?.content || '';
+    const previous = loadedFile.current;
+    const sameFile = previous !== null && previous.path === activeFile?.path;
+    if (!sameFile || draft === previous.content || draft === currentContent) {
+      setDraft(currentContent);
+      setOpenedMtimeMs(activeFile?.modifiedAtMs || 0);
+      setSaveConflict(null);
+      loadedFile.current = activeFile ? { path: activeFile.path, content: currentContent } : null;
+    }
+    if (activeFile?.hasConflict) {
+      setViewMode('merge');
+    } else if (viewMode === 'merge') {
+      setViewMode('editor');
+    }
+  }, [activeFile?.path, activeFile?.content, activeFile?.hasConflict, activeFile?.modifiedAtMs]);
+
+  useEffect(() => {
+    if (state.editMode !== 'local-sync' || !localFolder) return;
+    const { handle: root, mtimes } = localFolder;
+    let stopped = false;
+
+    const timer = window.setInterval(async () => {
+      if (syncBusyRef.current) return;
+      syncBusyRef.current = true;
+      const { entries, onSaveFile: save } = currentSyncRef.current;
+      try {
+        for (const entry of entries) {
+          if (stopped) break;
+          if (entry.isDir) continue;
+          const fh = await getLocalFileHandle(root, entry.path);
+          if (stopped) break;
+          if (!fh) continue;
+          const diskFile = await fh.getFile();
+          if (stopped) break;
+          const prevMtime = mtimes.get(entry.path);
+          if (!prevMtime) {
+            mtimes.set(entry.path, { local: diskFile.lastModified, remote: entry.mtimeMs });
+          } else if (diskFile.lastModified !== prevMtime.local) {
+            const text = await diskFile.text();
+            if (stopped) break;
+            const result = await save(entry.path, text, prevMtime.remote, false);
+            if (result.conflict || result.savedMtimeMs !== undefined) {
+              mtimes.set(entry.path, { local: diskFile.lastModified, remote: result.savedMtimeMs ?? prevMtime.remote });
+              if (!stopped) setLocalSyncStatus((result.conflict ? 'Remote file changed: ' : 'Synced ') + entry.path);
+            }
+          }
+        }
+      } catch {
+        // Ignore transient directory scan error
+      } finally {
+        syncBusyRef.current = false;
+      }
+    }, 800);
+
+    return () => {
+      stopped = true;
+      window.clearInterval(timer);
+    };
+  }, [state.editMode, localFolder]);
+
+  const handlePickLocalFolder = async () => {
+    const picker = (window as unknown as { showDirectoryPicker?: () => Promise<FileSystemDirectoryHandle> }).showDirectoryPicker;
+    if (!picker) {
+      setLocalSyncStatus('Your browser or embedded iframe blocks local folder access. Open GridHelm directly in Chrome/Edge on localhost.');
+      return;
+    }
+    try {
+      const handle = await picker();
+      setLocalFolder({ handle, mtimes: new Map() });
+      setLocalSyncStatus(`Watching local folder "${handle.name}" every 800ms`);
+    } catch {
+      setLocalSyncStatus('Folder selection cancelled.');
+    }
+  };
+
+  const isDirtyEditor = activeFile ? draft !== activeFile.content : false;
+  const hasUncommittedChanges = activeFile ? activeFile.content !== activeFile.headContent : false;
+  const dirtyFilesCount = state.dirtyPaths.length;
+  const changedPaths = Array.from(new Set(state.dirtyPaths));
+  const selectedCommitPaths = commitPaths.filter((path) => changedPaths.includes(path));
+
+  const selfId = state.connection.user.replace(/[^a-zA-Z0-9_-]/g, '').toLowerCase();
+  const concurrentViewer = activeFile
+    ? state.team.find(
+        (m) =>
+          m.id !== selfId &&
+          Date.now() - m.updatedAtMs < 120_000 &&
+          m.currentPanel === 'code' &&
+          m.viewingTarget === activeFile.path
+      )
+    : undefined;
+
+  const inspectedSnapshot = inspectedSnapshotId
+    ? state.snapshots.find((s) => s.id === inspectedSnapshotId) || null
+    : null;
+
+  const diffRows = useMemo(() => {
+    if (!activeFile) return [];
+    const oldLines = activeFile.headContent.split('\n');
+    const newLines = draft.split('\n');
+    const maxLen = Math.max(oldLines.length, newLines.length);
+    const rows: {
+      lineNo: number;
+      oldText: string;
+      newText: string;
+      changed: boolean;
+    }[] = [];
+    for (let i = 0; i < maxLen; i++) {
+      const o = oldLines[i] ?? '';
+      const n = newLines[i] ?? '';
+      rows.push({
+        lineNo: i + 1,
+        oldText: o,
+        newText: n,
+        changed: o !== n,
+      });
+    }
+    return rows;
+  }, [activeFile, draft]);
+
+  const handleSave = async (force = false) => {
+    if (!activeFile) return;
+    setSaving(true);
+    try {
+      const res = await onSaveFile(activeFile.path, draft, openedMtimeMs, force);
+      if (res.conflict && res.serverContent !== undefined) {
+        setSaveConflict(res.serverContent);
+      } else {
+        setSaveConflict(null);
+      }
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const handleCommitSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!commitMsg.trim() || !selectedCommitPaths.length || committing) return;
+    setCommitting(true);
+    try {
+      if (await onCommit(commitMsg.trim(), selectedCommitPaths)) {
+        setCommitMsg('');
+        setCommitPaths([]);
+      }
+    } finally {
+      setCommitting(false);
+    }
+  };
+
+  const handleFileNoteSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!activeFile || !fileNoteDraft.trim()) return;
+    await onAddFileNote(activeFile.path, fileNoteDraft.trim());
+    setFileNoteDraft('');
+  };
+
+  const handleCreateFileSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!newFileName.trim()) return;
+    const prefix = currentDir && currentDir !== '.' ? `${currentDir}/` : '';
+    const fullRel = newFileName.includes('/') ? newFileName.trim() : `${prefix}${newFileName.trim()}`;
+    await onCreateFile(fullRel);
+    setNewFileName('');
+    setCreatingFile(false);
+  };
+
+  const handleCreateBranchSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!newBranchName.trim()) return;
+    await onSwitchBranch(newBranchName.trim(), true);
+    setNewBranchName('');
+    setCreatingBranch(false);
+  };
+
+  const parentDir =
+    currentDir && currentDir !== '.'
+      ? currentDir.includes('/')
+        ? currentDir.slice(0, currentDir.lastIndexOf('/'))
+        : '.'
+      : null;
+
+  const linesCount = Math.max(1, draft.split('\n').length);
+
+  return (
+    <div className="space-y-4">
+      {/* Inspected Reproducible Snapshot Banner */}
+      {inspectedSnapshot && (
+        <div className="glass-surface rounded-xl p-4 space-y-2.5">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="text-xs">
+              <span className="font-mono font-semibold text-blue-600 dark:text-blue-400">
+                {inspectedSnapshot.id}
+              </span>
+              <span className="text-slate-500 dark:text-slate-400">
+                {' '}· Frozen from commit {inspectedSnapshot.commitHash} ({inspectedSnapshot.branch}) · {inspectedSnapshot.patchSummary}
+              </span>
+            </div>
+            <button
+              type="button"
+              onClick={onClearInspectedSnapshot}
+              className="glass-btn px-2.5 py-1 text-xs cursor-pointer"
+            >
+              Close Snapshot
+            </button>
+          </div>
+          <pre className="p-3 rounded-lg bg-slate-950 text-slate-100 font-mono text-xs overflow-x-auto border border-slate-800">
+            {inspectedSnapshot.diffPreview}
+          </pre>
+        </div>
+      )}
+
+      {/* Incoming Changes Banner */}
+      {state.incomingUpdate && (
+        <div className="glass-surface rounded-xl px-4 py-3 flex flex-wrap items-center justify-between gap-3">
+          <div className="flex items-center gap-2.5 text-sm text-slate-800 dark:text-slate-100">
+            <GitPullRequest className="w-4 h-4 text-blue-600 dark:text-blue-400 shrink-0" />
+            <span>{state.incomingUpdate.summary}</span>
+          </div>
+          <div className="flex items-center gap-2">
+            <button
+              type="button"
+              onClick={() => setShowIncomingDiff((v) => !v)}
+              className="glass-btn px-3 py-1.5 text-xs cursor-pointer"
+            >
+              {showIncomingDiff ? 'Hide Commits' : 'Review Commits'}
+            </button>
+            <button
+              type="button"
+              onClick={onPullIncoming}
+              className="glass-btn-primary px-3 py-1.5 text-xs cursor-pointer"
+            >
+              Pull {state.incomingUpdate.commitsCount} Commits
+            </button>
+          </div>
+        </div>
+      )}
+
+      {showIncomingDiff && state.incomingUpdate && (
+        <div className="glass-surface rounded-xl p-4 space-y-2">
+          <div className="text-xs font-semibold text-slate-700 dark:text-slate-200">
+            Incoming commits on {state.incomingUpdate.branch}
+          </div>
+          <div className="space-y-1.5 font-mono text-xs">
+            {state.incomingUpdate.commits.map((c) => (
+              <div key={c.hash} className="text-slate-700 dark:text-slate-300">
+                <span className="text-blue-600 dark:text-blue-400">{c.shortHash}</span> · {c.author}: {c.message} ({c.timestamp})
+              </div>
+            ))}
+          </div>
+        </div>
+      )}
+
+      {/* Top Code Workspace Controls */}
+      <div className="glass-surface rounded-xl p-3 flex flex-wrap items-center justify-between gap-3">
+        <div className="flex flex-wrap items-center gap-2.5">
+          <div className="flex items-center p-1 rounded-lg bg-slate-900/[0.05] dark:bg-white/[0.05]">
+            <button
+              type="button"
+              onClick={() => onSwitchMode('browser')}
+              className={`px-3 py-1.5 rounded-md text-xs font-medium transition-all duration-150 cursor-pointer whitespace-nowrap ${
+                state.editMode === 'browser'
+                  ? 'bg-white dark:bg-[#1D2535] text-slate-950 dark:text-white shadow-sm'
+                  : 'text-slate-500 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white'
+              }`}
+            >
+              Edit in Browser
+            </button>
+            <button
+              type="button"
+              onClick={() => onSwitchMode('local-sync')}
+              className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md text-xs font-medium transition-all duration-150 cursor-pointer whitespace-nowrap ${
+                state.editMode === 'local-sync'
+                  ? 'bg-white dark:bg-[#1D2535] text-slate-950 dark:text-white shadow-sm'
+                  : 'text-slate-500 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white'
+              }`}
+            >
+              <Laptop className="w-3.5 h-3.5" />
+              <span>Local Sync</span>
+            </button>
+          </div>
+
+          <div className="flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg bg-slate-900/[0.04] dark:bg-white/[0.04] border border-slate-900/[0.07] dark:border-white/[0.07]">
+            <GitBranch className="w-3.5 h-3.5 text-slate-500 dark:text-slate-400" />
+            <select
+              aria-label="Select git branch"
+              value={state.currentBranch}
+              onChange={(e) => onSwitchBranch(e.target.value, false)}
+              className="bg-transparent text-xs font-mono font-medium text-slate-800 dark:text-slate-200 focus:outline-none cursor-pointer"
+            >
+              {state.branches.map((b) => (
+                <option key={b} value={b} className="dark:bg-[#131924]">
+                  {b}
+                </option>
+              ))}
+            </select>
+            <button
+              type="button"
+              onClick={() => setCreatingBranch((v) => !v)}
+              title="Create new branch"
+              className="text-slate-500 hover:text-slate-900 dark:text-slate-400 dark:hover:text-white cursor-pointer"
+            >
+              <Plus className="w-3.5 h-3.5" />
+            </button>
+          </div>
+
+          {creatingBranch && (
+            <form onSubmit={handleCreateBranchSubmit} className="flex items-center gap-1.5">
+              <input
+                type="text"
+                value={newBranchName}
+                onChange={(e) => setNewBranchName(e.target.value)}
+                placeholder="feat/new-branch"
+                className="w-36 px-2.5 py-1 text-xs font-mono rounded-lg bg-white/80 dark:bg-white/[0.05] border border-slate-900/10 dark:border-white/10 focus:outline-none focus:ring-2 focus:ring-blue-500/40"
+              />
+              <button type="submit" className="glass-btn px-2.5 py-1 text-xs cursor-pointer">
+                Create
+              </button>
+            </form>
+          )}
+
+          <span className="text-xs text-slate-500 dark:text-slate-400 tabular-nums">
+            {dirtyFilesCount} modified · {state.connection.lastSyncMs} ms
+          </span>
+        </div>
+
+        <form onSubmit={handleCommitSubmit} className="flex flex-wrap items-center gap-2">
+          <details className="relative">
+            <summary className="glass-btn px-3 py-1.5 text-xs cursor-pointer">
+              Commit files ({selectedCommitPaths.length})
+            </summary>
+            <fieldset className="absolute right-0 z-20 mt-1 w-64 max-h-64 overflow-y-auto rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-[#1D2535] p-2 shadow-md" disabled={committing}>
+              <legend className="sr-only">Choose files to commit</legend>
+              {changedPaths.map((path) => (
+                <label key={path} className="flex items-center gap-2 px-2 py-1.5 text-xs">
+                  <input
+                    type="checkbox"
+                    checked={selectedCommitPaths.includes(path)}
+                    onChange={(event) => {
+                      const checked = event.target.checked;
+                      setCommitPaths((paths) => checked ? [...paths, path] : paths.filter((selected) => selected !== path));
+                    }}
+                  />
+                  <span className="font-mono break-all">{path}</span>
+                </label>
+              ))}
+              {changedPaths.length === 0 && <p className="px-2 py-1.5 text-xs">No changed files</p>}
+            </fieldset>
+          </details>
+          <input
+            type="text"
+            value={commitMsg}
+            disabled={committing}
+            onChange={(e) => setCommitMsg(e.target.value)}
+            placeholder="Commit message..."
+            className="w-48 sm:w-56 px-3 py-1.5 text-xs rounded-lg bg-white/80 dark:bg-white/[0.05] border border-slate-900/10 dark:border-white/10 focus:outline-none focus:ring-2 focus:ring-blue-500/40"
+          />
+          <button
+            type="submit"
+            disabled={!commitMsg.trim() || !selectedCommitPaths.length || committing}
+            className="glass-btn px-3 py-1.5 text-xs cursor-pointer disabled:opacity-45"
+          >
+            <GitCommitHorizontal className="w-3.5 h-3.5" />
+            <span>Commit</span>
+          </button>
+          <button
+            type="button"
+            onClick={onPullIncoming}
+            className="glass-btn px-3 py-1.5 text-xs cursor-pointer"
+          >
+            <GitPullRequest className="w-3.5 h-3.5" />
+            <span>Pull</span>
+          </button>
+          <button
+            type="button"
+            onClick={onPush}
+            className="glass-btn px-3 py-1.5 text-xs cursor-pointer"
+          >
+            <Upload className="w-3.5 h-3.5" />
+            <span>Push</span>
+          </button>
+        </form>
+      </div>
+
+      {/* Main Split: Lazy Folder Explorer + Editor/Diff */}
+      <div className="grid grid-cols-1 lg:grid-cols-12 gap-4 items-stretch">
+        <div className="lg:col-span-3 glass-surface rounded-xl p-3 flex flex-col justify-between">
+          <div className="space-y-1">
+            <div className="px-2 py-1 text-xs font-semibold text-slate-500 dark:text-slate-400 flex items-center justify-between gap-2">
+              <span className="truncate font-mono">
+                {currentDir === '.' ? '/' : `/${currentDir}`}
+              </span>
+              <button
+                type="button"
+                onClick={() => setCreatingFile((v) => !v)}
+                className="glass-btn px-2 py-1 text-[11px] cursor-pointer shrink-0"
+                title="Create new file"
+              >
+                <FilePlus2 className="w-3 h-3" />
+                <span>New</span>
+              </button>
+            </div>
+
+            {creatingFile && (
+              <form onSubmit={handleCreateFileSubmit} className="p-1.5 flex gap-1.5">
+                <input
+                  type="text"
+                  value={newFileName}
+                  onChange={(e) => setNewFileName(e.target.value)}
+                  placeholder="script.py"
+                  className="flex-1 min-w-0 px-2.5 py-1 text-xs font-mono rounded-lg bg-white/80 dark:bg-white/[0.05] border border-slate-900/10 dark:border-white/10 focus:outline-none focus:ring-2 focus:ring-blue-500/40"
+                />
+                <button type="submit" className="glass-btn-primary px-2.5 py-1 text-xs cursor-pointer">
+                  Add
+                </button>
+              </form>
+            )}
+
+            {parentDir !== null && (
+              <button
+                type="button"
+                onClick={() => onOpenFolder(parentDir)}
+                className="w-full flex items-center gap-2 px-2.5 py-1.5 rounded-lg text-xs text-slate-600 dark:text-slate-300 hover:bg-slate-900/[0.04] dark:hover:bg-white/[0.04] cursor-pointer"
+              >
+                <ArrowUp className="w-3.5 h-3.5" />
+                <span className="font-mono">..</span>
+              </button>
+            )}
+
+            {state.entries.map((entry) => {
+              if (entry.isDir) {
+                return (
+                  <button
+                    key={entry.path}
+                    type="button"
+                    onClick={() => onOpenFolder(entry.path)}
+                    className="w-full flex items-center justify-between px-2.5 py-2 rounded-lg text-xs text-slate-700 dark:text-slate-300 hover:bg-slate-900/[0.04] dark:hover:bg-white/[0.04] cursor-pointer"
+                  >
+                    <span className="flex items-center gap-2 min-w-0">
+                      <Folder className="w-3.5 h-3.5 shrink-0 text-blue-600 dark:text-blue-400" />
+                      <span className="truncate font-mono">{entry.name}/</span>
+                    </span>
+                  </button>
+                );
+              }
+
+              const selected = activeFile?.path === entry.path;
+              const isDirty = state.dirtyPaths.includes(entry.path);
+              const isConflict = state.conflictPaths.includes(entry.path);
+              return (
+                <button
+                  key={entry.path}
+                  type="button"
+                  onClick={() => onSelectFile(entry.path)}
+                  className={`w-full flex items-center justify-between px-2.5 py-2 rounded-lg text-xs transition-colors cursor-pointer ${
+                    selected
+                      ? 'bg-blue-600/10 text-blue-700 dark:bg-blue-500/15 dark:text-blue-300 font-medium'
+                      : 'text-slate-700 dark:text-slate-300 hover:bg-slate-900/[0.04] dark:hover:bg-white/[0.04]'
+                  }`}
+                >
+                  <span className="flex items-center gap-2 min-w-0">
+                    <FileCode2 className="w-3.5 h-3.5 shrink-0 opacity-75" />
+                    <span className="truncate font-mono">{entry.name}</span>
+                  </span>
+                  <span className="font-mono text-[11px] shrink-0">
+                    {isConflict ? (
+                      <span className="text-amber-600 dark:text-amber-400 font-semibold">!</span>
+                    ) : isDirty ? (
+                      <span className="text-blue-600 dark:text-blue-400 font-semibold">M</span>
+                    ) : null}
+                  </span>
+                </button>
+              );
+            })}
+
+            {state.entries.length === 0 && (
+              <p className="px-2 py-4 text-xs text-slate-400 dark:text-slate-500">
+                Folder is empty. Click New to create a file.
+              </p>
+            )}
+          </div>
+
+          <div className="mt-5 pt-3 border-t border-slate-900/[0.07] dark:border-white/[0.07] space-y-2">
+            <span className="px-1 text-xs font-semibold text-slate-500 dark:text-slate-400">
+              Recent Commits
+            </span>
+            <div className="space-y-2">
+              {state.commits.slice(0, 4).map((c) => (
+                <div key={c.hash} className="px-1 text-xs">
+                  <div className="text-slate-800 dark:text-slate-200 truncate font-medium">
+                    {c.message}
+                  </div>
+                  <div className="text-[11px] text-slate-500 dark:text-slate-400 font-mono">
+                    {c.shortHash} · {c.author} · {c.timestamp}
+                  </div>
+                </div>
+              ))}
+              {state.commits.length === 0 && (
+                <div className="px-1 text-[11px] text-slate-400 dark:text-slate-500">
+                  No commits on this branch yet.
+                </div>
+              )}
+            </div>
+          </div>
+        </div>
+
+        {/* Code Editor / Side-by-Side Diff / Visual Merge */}
+        <div className="lg:col-span-9 glass-surface rounded-xl overflow-hidden flex flex-col">
+          {activeFile ? (
+            <>
+              <div className="px-4 py-2.5 border-b border-slate-900/[0.07] dark:border-white/[0.07] flex flex-wrap items-center justify-between gap-3">
+                <div className="flex items-center gap-3 text-xs">
+                  <span className="font-mono font-semibold text-slate-900 dark:text-white">
+                    {activeFile.path}
+                  </span>
+                  <span className="text-slate-400 dark:text-slate-500 tabular-nums">
+                    {activeFile.sizeBytes} B · {activeFile.lastModified}
+                  </span>
+                </div>
+
+                <div className="flex flex-wrap items-center gap-2">
+                  <div className="flex items-center p-0.5 rounded-lg bg-slate-900/[0.05] dark:bg-white/[0.05]">
+                    <button
+                      type="button"
+                      onClick={() => setViewMode('editor')}
+                      className={`px-2.5 py-1 rounded-md text-xs font-medium cursor-pointer ${
+                        viewMode === 'editor'
+                          ? 'bg-white dark:bg-[#1D2535] text-slate-950 dark:text-white shadow-xs'
+                          : 'text-slate-500 dark:text-slate-400'
+                      }`}
+                    >
+                      Editor
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setViewMode('diff')}
+                      className={`px-2.5 py-1 rounded-md text-xs font-medium cursor-pointer ${
+                        viewMode === 'diff'
+                          ? 'bg-white dark:bg-[#1D2535] text-slate-950 dark:text-white shadow-xs'
+                          : 'text-slate-500 dark:text-slate-400'
+                      }`}
+                    >
+                      Side-by-Side Diff
+                    </button>
+                    {activeFile.hasConflict && (
+                      <button
+                        type="button"
+                        onClick={() => setViewMode('merge')}
+                        className={`px-2.5 py-1 rounded-md text-xs font-medium cursor-pointer ${
+                          viewMode === 'merge'
+                            ? 'bg-amber-500 text-white shadow-xs'
+                            : 'text-amber-600 dark:text-amber-400'
+                        }`}
+                      >
+                        Visual Merge
+                      </button>
+                    )}
+                  </div>
+
+                  <button
+                    type="button"
+                    onClick={() => onCopyShareLink(`?panel=code&file=${encodeURIComponent(activeFile.path)}`)}
+                    className="glass-btn px-2.5 py-1.5 text-xs cursor-pointer"
+                  >
+                    <Copy className="w-3.5 h-3.5" />
+                    <span>Share</span>
+                  </button>
+
+                  {state.editMode === 'browser' ? (
+                    <button
+                      type="button"
+                      onClick={() => handleSave(false)}
+                      disabled={!isDirtyEditor || saving}
+                      className="glass-btn-primary px-3 py-1.5 text-xs cursor-pointer disabled:opacity-45"
+                    >
+                      <Save className="w-3.5 h-3.5" />
+                      <span>{saving ? 'Saving...' : isDirtyEditor ? 'Save' : 'Saved'}</span>
+                    </button>
+                  ) : (
+                    <button
+                      type="button"
+                      onClick={handlePickLocalFolder}
+                      className="glass-btn-primary px-3 py-1.5 text-xs cursor-pointer"
+                    >
+                      <FolderSync className="w-3.5 h-3.5" />
+                      <span>{localFolderName ? `Watching ${localFolderName}` : 'Select Local Folder'}</span>
+                    </button>
+                  )}
+                </div>
+              </div>
+
+              {concurrentViewer && (
+                <div className="px-4 py-2 bg-amber-500/10 border-b border-amber-500/20 flex items-center gap-2 text-xs text-amber-800 dark:text-amber-200">
+                  <AlertTriangle className="w-3.5 h-3.5 shrink-0" />
+                  <span>
+                    Edit safety notice: {concurrentViewer.name} also has {activeFile.path} open right now.
+                  </span>
+                </div>
+              )}
+
+              {saveConflict !== null && (
+                <div className="px-4 py-2.5 bg-red-500/10 border-b border-red-500/20 flex flex-wrap items-center justify-between gap-2 text-xs text-red-800 dark:text-red-200">
+                  <span>Conflict detected: {activeFile.path} changed on disk since you opened it.</span>
+                  <div className="flex items-center gap-2">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setDraft(saveConflict);
+                        setSaveConflict(null);
+                      }}
+                      className="glass-btn px-2.5 py-1 text-xs cursor-pointer"
+                    >
+                      <RefreshCw className="w-3 h-3" />
+                      <span>Reload Server</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => handleSave(true)}
+                      className="glass-btn-danger px-2.5 py-1 text-xs cursor-pointer"
+                    >
+                      Overwrite Server
+                    </button>
+                  </div>
+                </div>
+              )}
+
+              {state.editMode === 'local-sync' && (
+                <div className="px-4 py-2 bg-blue-500/[0.07] border-b border-blue-500/15 flex flex-wrap items-center justify-between gap-2 text-xs text-blue-800 dark:text-blue-200">
+                  <span>
+                    {localSyncStatus ||
+                      'Select a local folder to sync changes to files listed here.'}
+                  </span>
+                </div>
+              )}
+
+              {viewMode === 'editor' && (
+                <div className="flex flex-1 min-h-[380px] max-h-[500px] overflow-auto bg-white/50 dark:bg-[#0B0F17]/60 font-mono text-xs leading-6">
+                  <div className="py-3 px-3 text-right select-none text-slate-400 dark:text-slate-600 border-r border-slate-900/[0.06] dark:border-white/[0.06] tabular-nums">
+                    {Array.from({ length: linesCount }).map((_, idx) => (
+                      <div key={idx}>{idx + 1}</div>
+                    ))}
+                  </div>
+                  <textarea
+                    aria-label={`Code editor for ${activeFile.path}`}
+                    value={draft}
+                    onChange={(e) => setDraft(e.target.value)}
+                    onKeyDown={(e) => {
+                      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 's') {
+                        e.preventDefault();
+                        if (isDirtyEditor) handleSave(false);
+                      }
+                    }}
+                    spellCheck={false}
+                    className="flex-1 p-3 bg-transparent text-slate-900 dark:text-slate-100 resize-none focus:outline-none leading-6 font-mono min-w-0"
+                  />
+                </div>
+              )}
+
+              {viewMode === 'diff' && (
+                <div className="flex-1 min-h-[380px] max-h-[500px] overflow-auto font-mono text-xs">
+                  <div className="grid grid-cols-2 border-b border-slate-900/[0.07] dark:border-white/[0.07] bg-slate-900/[0.03] dark:bg-white/[0.03] text-[11px] font-sans font-medium text-slate-500 dark:text-slate-400">
+                    <div className="px-4 py-2 border-r border-slate-900/[0.07] dark:border-white/[0.07]">
+                      HEAD ({state.commits[0]?.shortHash || 'HEAD'})
+                    </div>
+                    <div className="px-4 py-2">
+                      Working Tree ({hasUncommittedChanges || isDirtyEditor ? 'Modified' : 'Clean'})
+                    </div>
+                  </div>
+                  {diffRows.map((row) => (
+                    <div
+                      key={row.lineNo}
+                      className={`grid grid-cols-2 border-b border-slate-900/[0.03] dark:border-white/[0.03] ${
+                        row.changed ? 'bg-blue-500/[0.04]' : ''
+                      }`}
+                    >
+                      <div
+                        className={`px-3 py-0.5 flex gap-3 border-r border-slate-900/[0.07] dark:border-white/[0.07] overflow-x-auto ${
+                          row.changed ? 'bg-red-500/[0.08] text-red-900 dark:text-red-200' : 'text-slate-600 dark:text-slate-400'
+                        }`}
+                      >
+                        <span className="w-6 shrink-0 text-right opacity-50 tabular-nums">{row.lineNo}</span>
+                        <span className="whitespace-pre">{row.oldText}</span>
+                      </div>
+                      <div
+                        className={`px-3 py-0.5 flex gap-3 overflow-x-auto ${
+                          row.changed ? 'bg-emerald-500/[0.08] text-emerald-900 dark:text-emerald-200' : 'text-slate-800 dark:text-slate-200'
+                        }`}
+                      >
+                        <span className="w-6 shrink-0 text-right opacity-50 tabular-nums">{row.lineNo}</span>
+                        <span className="whitespace-pre">{row.newText}</span>
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              )}
+
+              {viewMode === 'merge' && activeFile.hasConflict && (
+                <div className="p-4 space-y-4">
+                  <div className="flex flex-wrap items-center justify-between gap-3">
+                    <div>
+                      <h3 className="text-sm font-semibold text-slate-900 dark:text-white">
+                        Visual Merge Resolver · {activeFile.path}
+                      </h3>
+                      <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
+                        Conflict with incoming change ({activeFile.incomingAuthor || 'upstream'}). Choose a resolution without raw conflict markers.
+                      </p>
+                    </div>
+                    <div className="flex flex-wrap items-center gap-2">
+                      <button
+                        type="button"
+                        onClick={() => onResolveConflict(activeFile.path, 'current')}
+                        className="glass-btn px-3 py-1.5 text-xs cursor-pointer"
+                      >
+                        Accept Current
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => onResolveConflict(activeFile.path, 'incoming')}
+                        className="glass-btn-primary px-3 py-1.5 text-xs cursor-pointer"
+                      >
+                        <Check className="w-3.5 h-3.5" />
+                        <span>Accept Incoming</span>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => onResolveConflict(activeFile.path, 'both')}
+                        className="glass-btn px-3 py-1.5 text-xs cursor-pointer"
+                      >
+                        Accept Both
+                      </button>
+                    </div>
+                  </div>
+
+                  <div className="grid grid-cols-1 md:grid-cols-2 gap-4 font-mono text-xs">
+                    <div className="rounded-xl border border-slate-900/[0.08] dark:border-white/[0.08] overflow-hidden">
+                      <div className="px-3 py-2 bg-slate-900/[0.04] dark:bg-white/[0.04] font-sans text-xs font-medium text-slate-700 dark:text-slate-200">
+                        Your Worktree
+                      </div>
+                      <pre className="p-3 overflow-x-auto text-slate-800 dark:text-slate-200 leading-relaxed max-h-[340px]">
+                        {activeFile.content}
+                      </pre>
+                    </div>
+                    <div className="rounded-xl border border-blue-500/25 overflow-hidden">
+                      <div className="px-3 py-2 bg-blue-500/10 font-sans text-xs font-medium text-blue-800 dark:text-blue-200">
+                        Incoming Change
+                      </div>
+                      <pre className="p-3 overflow-x-auto text-slate-800 dark:text-slate-200 leading-relaxed max-h-[340px]">
+                        {activeFile.incomingContent}
+                      </pre>
+                    </div>
+                  </div>
+                </div>
+              )}
+
+              <div className="px-4 py-3 border-t border-slate-900/[0.07] dark:border-white/[0.07] space-y-2.5 bg-slate-900/[0.015] dark:bg-white/[0.015]">
+                <div className="flex items-center justify-between text-xs">
+                  <span className="font-semibold text-slate-700 dark:text-slate-200">
+                    File Notes ({activeFile.notes?.length || 0})
+                  </span>
+                  <span className="text-[11px] text-slate-400 dark:text-slate-500">Stored in .hub/</span>
+                </div>
+                <form onSubmit={handleFileNoteSubmit} className="flex gap-2">
+                  <input
+                    type="text"
+                    value={fileNoteDraft}
+                    onChange={(e) => setFileNoteDraft(e.target.value)}
+                    placeholder={`Leave a note on ${activeFile.name}...`}
+                    className="flex-1 px-3 py-1.5 text-xs rounded-lg bg-white/80 dark:bg-white/[0.05] border border-slate-900/10 dark:border-white/10 focus:outline-none focus:ring-2 focus:ring-blue-500/40"
+                  />
+                  <button
+                    type="submit"
+                    disabled={!fileNoteDraft.trim()}
+                    className="glass-btn px-3 py-1.5 text-xs cursor-pointer disabled:opacity-45"
+                  >
+                    <MessageSquarePlus className="w-3.5 h-3.5" />
+                    <span>Add Note</span>
+                  </button>
+                </form>
+                {activeFile.notes && activeFile.notes.length > 0 && (
+                  <div className="space-y-1.5">
+                    {activeFile.notes.map((n) => (
+                      <div key={n.id} className="text-xs text-slate-700 dark:text-slate-300">
+                        <span className="font-semibold text-slate-900 dark:text-white">{n.author}</span>{' '}
+                        <span className="text-[11px] text-slate-400">({n.timestamp}):</span> {n.text}
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </div>
+            </>
+          ) : (
+            <div className="flex-1 min-h-[380px] flex flex-col items-center justify-center p-8 text-center space-y-2">
+              <FileCode2 className="w-7 h-7 text-slate-400" />
+              <div className="text-sm font-medium text-slate-700 dark:text-slate-200">
+                Select a file to edit or inspect diffs
+              </div>
+              <p className="text-xs text-slate-500 dark:text-slate-400 max-w-sm">
+                Choose any file from the worktree explorer on the left, or click New to create a Python training script.
+              </p>
+            </div>
+          )}
+        </div>
+      </div>
+    </div>
+  );
+}
