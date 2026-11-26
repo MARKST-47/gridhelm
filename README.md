@@ -39,9 +39,10 @@ Local Folder mode uses the server process's filesystem and Git permissions.
    scp cluster_agent.py user@login.cluster.edu:bin/cluster_agent.py
    ```
 
-   On the cluster, `~` means your home directory. GridHelm starts this Python
-   script over SSH to read files and interact with Slurm. The cluster needs
-   Python 3.8 or newer. Copy the latest script again after updating GridHelm.
+   GridHelm starts the agent over SSH with the server's `python3`. Use Python 3,
+   version 3.8 or later. Python 3.14 is included. To check which version GridHelm
+   will use, run `ssh user@login.cluster.edu python3 --version` from your machine.
+   Copy the latest script again after updating GridHelm.
 4. **Sign in.** Pick **SSH Cluster**, enter your SSH address in **SSH Target**,
    paste the path from `pwd` into **Worktree Path**, and click **Connect**.
 
@@ -49,6 +50,26 @@ GridHelm uses key-based SSH without login prompts. To check whether that works,
 run `ssh -o BatchMode=yes user@login.cluster.edu true` from your machine.
 If it fails, your terminal login may depend on an interactive password or MFA
 prompt that GridHelm cannot answer.
+
+### Connect to a Windows workstation
+
+Windows OpenSSH can open a remote workspace for file editing and Git. Install
+Python 3.8 or newer on Windows and confirm that
+`ssh username@192.168.1.10 python --version` works from your Mac. For Git
+operations, Git for Windows must also be on the SSH account's PATH.
+
+Download the current `cluster_agent.py` from the GridHelm sign-in screen.
+If it downloaded to your Mac's Downloads folder, upload it straight to your
+Windows home folder:
+
+```sh
+scp ~/Downloads/cluster_agent.py username@192.168.1.10:cluster_agent.py
+```
+
+In **SSH Cluster**, use the same SSH target and enter a full Windows path such
+as `C:\Users\username\My Project` in **Worktree Path**. Click **Connect**.
+SSH authentication must work without an interactive prompt. Job submission
+requires a Slurm cluster.
 
 ## Jobs and Git
 
@@ -84,3 +105,9 @@ bun run test
 
 The tests use Python 3 and a temporary workspace. See [Security](SECURITY.md)
 for the trust model and current limits.
+
+To verify Windows SSH end to end after uploading the current agent, set
+`GRIDHELM_TEST_WINDOWS_SSH` to the SSH target or config alias,
+`GRIDHELM_TEST_WINDOWS_WORKTREE` to a full Windows workspace path, and
+`GRIDHELM_TEST_WINDOWS_FILE` to a readable text file relative to it.
+Then run `bun run test`. The check uses your SSH keys and known hosts.
