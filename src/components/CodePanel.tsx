@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useEffect, useMemo, useRef, useState, type Dispatch, type SetStateAction } from 'react';
 import {
   AlertTriangle,
   ArrowUp,
@@ -22,17 +22,19 @@ import type { ClusterState, EditMode } from '../types/cluster';
 
 interface CodePanelProps {
   state: ClusterState;
+  drafts: Map<string, EditorDraft>;
+  setDrafts: Dispatch<SetStateAction<Map<string, EditorDraft>>>;
   currentDir: string;
   inspectedSnapshotId: string | null;
   onClearInspectedSnapshot: () => void;
   onOpenFolder: (dirPath: string) => Promise<void>;
-  onSelectFile: (path: string) => Promise<void>;
+  onSelectFile: (path: string) => Promise<boolean | void>;
   onCreateFile: (path: string) => Promise<void>;
   onSaveFile: (
     path: string,
     content: string,
     expectedMtimeMs?: number,
-    force?: boolean
+    options?: { force?: boolean; sync?: boolean }
   ) => Promise<{ conflict?: boolean; serverContent?: string; savedMtimeMs?: number }>;
   onAddFileNote: (path: string, text: string) => Promise<void>;
   onResolveConflict: (path: string, resolution: 'current' | 'incoming' | 'both') => Promise<void>;
@@ -45,6 +47,18 @@ interface CodePanelProps {
 }
 
 type CodeViewMode = 'editor' | 'diff' | 'merge';
+export type EditorDraft = { content: string; mtimeMs: number };
+
+export async function readSyncText(file: Blob): Promise<string | null> {
+  if (file.size > 2 * 1024 * 1024) return null;
+  const bytes = await file.arrayBuffer();
+  try {
+    const text = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(bytes);
+    return /[\x00-\x08\x0B\x0E-\x1F]/.test(text) ? null : text;
+  } catch {
+    return null;
+  }
+}
 
 export async function getLocalFileHandle(
   root: FileSystemDirectoryHandle,
@@ -64,6 +78,8 @@ export async function getLocalFileHandle(
 
 export function CodePanel({
   state,
+  drafts,
+  setDrafts,
   currentDir,
   inspectedSnapshotId,
   onClearInspectedSnapshot,
@@ -81,10 +97,27 @@ export function CodePanel({
   onCopyShareLink,
 }: CodePanelProps) {
   const activeFile = state.activeFile;
+  const draftKey = JSON.stringify([state.currentBranch, activeFile?.path]);
+  const edit = drafts.get(draftKey);
+  const draft = edit?.content ?? activeFile?.content ?? '';
+  const [conflict, setConflict] = useState<{ key: string; content: string } | null>(null);
+  const saveConflict = conflict?.key === draftKey ? conflict.content : null;
 
-  const [draft, setDraft] = useState(activeFile?.content || '');
-  const [openedMtimeMs, setOpenedMtimeMs] = useState(activeFile?.modifiedAtMs || 0);
-  const [saveConflict, setSaveConflict] = useState<string | null>(null);
+  const setDraft = (content: string) => {
+    if (!activeFile) return;
+    setDrafts((current) => {
+      const next = new Map(current);
+      if (content === activeFile.content) next.delete(draftKey);
+      else next.set(draftKey, { content, mtimeMs: current.get(draftKey)?.mtimeMs ?? activeFile.modifiedAtMs });
+      return next;
+    });
+  };
+  const clearDraft = () => setDrafts((current) => {
+    if (current.get(draftKey) !== edit) return current;
+    const next = new Map(current);
+    next.delete(draftKey);
+    return next;
+  });
   const [viewMode, setViewMode] = useState<CodeViewMode>(
     activeFile?.hasConflict ? 'merge' : 'editor'
   );
@@ -107,7 +140,6 @@ export function CodePanel({
 
   const syncBusyRef = useRef(false);
   const currentSyncRef = useRef({ entries: state.entries, onSaveFile });
-  const loadedFile = useRef<{ path: string; content: string } | null>(null);
 
   useEffect(() => {
     setCommitPaths([]);
@@ -125,21 +157,12 @@ export function CodePanel({
   }, [state.entries, onSaveFile]);
 
   useEffect(() => {
-    const currentContent = activeFile?.content || '';
-    const previous = loadedFile.current;
-    const sameFile = previous !== null && previous.path === activeFile?.path;
-    if (!sameFile || draft === previous.content || draft === currentContent) {
-      setDraft(currentContent);
-      setOpenedMtimeMs(activeFile?.modifiedAtMs || 0);
-      setSaveConflict(null);
-      loadedFile.current = activeFile ? { path: activeFile.path, content: currentContent } : null;
-    }
     if (activeFile?.hasConflict) {
       setViewMode('merge');
     } else if (viewMode === 'merge') {
       setViewMode('editor');
     }
-  }, [activeFile?.path, activeFile?.content, activeFile?.hasConflict, activeFile?.modifiedAtMs]);
+  }, [draftKey, activeFile?.hasConflict]);
 
   useEffect(() => {
     if (state.editMode !== 'local-sync' || !localFolder) return;
@@ -163,9 +186,14 @@ export function CodePanel({
           if (!prevMtime) {
             mtimes.set(entry.path, { local: diskFile.lastModified, remote: entry.mtimeMs });
           } else if (diskFile.lastModified !== prevMtime.local) {
-            const text = await diskFile.text();
+            const text = await readSyncText(diskFile);
             if (stopped) break;
-            const result = await save(entry.path, text, prevMtime.remote, false);
+            if (text === null) {
+              mtimes.set(entry.path, { local: diskFile.lastModified, remote: prevMtime.remote });
+              setLocalSyncStatus('Skipped: only UTF-8 text up to 2 MB can be synced (' + entry.path + ').');
+              continue;
+            }
+            const result = await save(entry.path, text, prevMtime.remote, { sync: true });
             if (result.conflict || result.savedMtimeMs !== undefined) {
               mtimes.set(entry.path, { local: diskFile.lastModified, remote: result.savedMtimeMs ?? prevMtime.remote });
               if (!stopped) setLocalSyncStatus((result.conflict ? 'Remote file changed: ' : 'Synced ') + entry.path);
@@ -200,7 +228,7 @@ export function CodePanel({
     }
   };
 
-  const isDirtyEditor = activeFile ? draft !== activeFile.content : false;
+  const isDirtyEditor = Boolean(edit);
   const hasUncommittedChanges = activeFile ? activeFile.content !== activeFile.headContent : false;
   const dirtyFilesCount = state.dirtyPaths.length;
   const changedPaths = Array.from(new Set(state.dirtyPaths));
@@ -246,14 +274,15 @@ export function CodePanel({
   }, [activeFile, draft]);
 
   const handleSave = async (force = false) => {
-    if (!activeFile) return;
+    if (!activeFile || !edit || saving) return;
     setSaving(true);
     try {
-      const res = await onSaveFile(activeFile.path, draft, openedMtimeMs, force);
+      const res = await onSaveFile(activeFile.path, draft, edit.mtimeMs, { force });
       if (res.conflict && res.serverContent !== undefined) {
-        setSaveConflict(res.serverContent);
-      } else {
-        setSaveConflict(null);
+        setConflict({ key: draftKey, content: res.serverContent });
+      } else if (res.savedMtimeMs !== undefined) {
+        clearDraft();
+        setConflict(null);
       }
     } finally {
       setSaving(false);
@@ -730,9 +759,11 @@ export function CodePanel({
                   <div className="flex items-center gap-2">
                     <button
                       type="button"
-                      onClick={() => {
-                        setDraft(saveConflict);
-                        setSaveConflict(null);
+                      onClick={async () => {
+                        if (await onSelectFile(activeFile.path)) {
+                          clearDraft();
+                          setConflict(null);
+                        }
                       }}
                       className="glass-btn px-2.5 py-1 text-xs cursor-pointer"
                     >
@@ -769,6 +800,7 @@ export function CodePanel({
                   <textarea
                     aria-label={`Code editor for ${activeFile.path}`}
                     value={draft}
+                    readOnly={saving}
                     onChange={(e) => setDraft(e.target.value)}
                     onKeyDown={(e) => {
                       if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 's') {

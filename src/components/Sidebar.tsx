@@ -29,7 +29,6 @@ export function Sidebar({
 }: SidebarProps) {
   const { connection, team, jobs, gpus } = state;
   const runningCount = jobs.filter((j) => j.state === 'RUNNING').length;
-  const freeGpus = gpus.filter((g) => g.allocatedJobId === null).length;
 
   const content = (
     <aside className="w-[248px] h-full flex flex-col justify-between bg-white/60 dark:bg-[#0E131D]/75 backdrop-blur-xl border-r border-slate-900/[0.08] dark:border-white/[0.08] p-4 select-none">
@@ -110,9 +109,9 @@ export function Sidebar({
               }}
               className="glass-surface rounded-xl p-2.5 text-left hover:border-blue-500/35 transition-colors cursor-pointer"
             >
-              <div className="text-[11px] text-slate-500 dark:text-slate-400">Free GPUs</div>
-              <div className="text-lg font-semibold font-mono tabular-nums text-emerald-600 dark:text-emerald-400 mt-0.5">
-                {freeGpus}
+              <div className="text-[11px] text-slate-500 dark:text-slate-400">GPUs Detected</div>
+              <div className="text-lg font-semibold font-mono tabular-nums text-slate-900 dark:text-white mt-0.5">
+                {gpus.length}
               </div>
             </button>
           </div>

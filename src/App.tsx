@@ -1,4 +1,5 @@
 import { lazy, Suspense, useCallback, useEffect, useRef, useState } from 'react';
+import type { EditorDraft } from './components/CodePanel';
 import { AnimatePresence, motion } from 'motion/react';
 import type { ClusterState, EditMode, PanelId, SlurmJob } from './types/cluster';
 import { LoginScreen } from './components/LoginScreen';
@@ -37,6 +38,7 @@ export async function readActionResponse(response: Response): Promise<ActionResu
 export default function App() {
   const [authToken, setAuthToken] = useState<string | null>(null);
   const [state, setState] = useState<ClusterState | null>(null);
+  const [drafts, setDrafts] = useState(() => new Map<string, EditorDraft>());
   const [activePanel, setActivePanel] = useState<PanelId>('code');
   const [currentDir, setCurrentDir] = useState<string>('.');
   const [inspectedSnapshotId, setInspectedSnapshotId] = useState<string | null>(null);
@@ -44,7 +46,6 @@ export default function App() {
   const [selectedRunId, setSelectedRunId] = useState<string>('');
   const [submitModalOpen, setSubmitModalOpen] = useState(false);
   const [cloneSourceJob, setCloneSourceJob] = useState<SlurmJob | null>(null);
-  const [partitionPreset, setPartitionPreset] = useState<string | null>(null);
   const [agentModalOpen, setAgentModalOpen] = useState(false);
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
   const [notificationsEnabled, setNotificationsEnabled] = useState(false);
@@ -55,6 +56,13 @@ export default function App() {
 
   const prevJobStatesRef = useRef<Map<string, string>>(new Map());
   const toastTimerRef = useRef<number | null>(null);
+
+  useEffect(() => {
+    if (!drafts.size) return;
+    const warn = (event: BeforeUnloadEvent) => event.preventDefault();
+    window.addEventListener('beforeunload', warn);
+    return () => window.removeEventListener('beforeunload', warn);
+  }, [drafts.size]);
 
   const showToast = useCallback((msg: string) => {
     setToast(msg);
@@ -229,6 +237,7 @@ export default function App() {
   };
 
   const handleDisconnect = async () => {
+    if (drafts.size && !window.confirm('Discard unsaved drafts and disconnect?')) return;
     if (authToken) {
       await fetch('/api/auth/logout', {
         method: 'POST',
@@ -238,6 +247,7 @@ export default function App() {
     prevJobStatesRef.current.clear();
     setAuthToken(null);
     setState(null);
+    setDrafts(new Map());
     setCurrentDir('.');
     setSelectedJobId('');
     setSelectedRunId('');
@@ -280,6 +290,7 @@ export default function App() {
         onToggleTheme={toggleTheme}
         onAuthenticated={(token, initialState) => {
           prevJobStatesRef.current.clear();
+          setDrafts(new Map());
           setAuthToken(token);
           setState(initialState);
           setCurrentDir('.');
@@ -301,7 +312,6 @@ export default function App() {
         onSelectPanel={handleSelectPanel}
         onOpenSubmit={state.connection.windowsWorkspace ? undefined : () => {
           setCloneSourceJob(null);
-          setPartitionPreset(null);
           setSubmitModalOpen(true);
         }}
         onToggleMobileMenu={() => setMobileMenuOpen((v) => !v)}
@@ -348,6 +358,8 @@ export default function App() {
               {activePanel === 'code' && (
                 <CodePanel
                   state={state}
+                  drafts={drafts}
+                  setDrafts={setDrafts}
                   currentDir={currentDir}
                   inspectedSnapshotId={inspectedSnapshotId}
                   onClearInspectedSnapshot={() => setInspectedSnapshotId(null)}
@@ -358,19 +370,21 @@ export default function App() {
                     }
                   }}
                   onSelectFile={async (path) => {
-                    await postAction('/api/cluster/files/open', { path });
+                    const res = await postAction('/api/cluster/files/open', { path });
+                    if (!res.ok) showToast(res.error || 'Could not open file');
+                    return res.ok;
                   }}
                   onCreateFile={async (path) => {
                     const res = await postAction('/api/cluster/files/create', { path, content: '' });
                     if (res.ok) showToast(`Created ${path}`);
                     else showToast(res.error || 'Could not create file');
                   }}
-                  onSaveFile={async (path, content, expectedMtimeMs, force) => {
+                  onSaveFile={async (path, content, expectedMtimeMs, options) => {
                     const res = await postAction('/api/cluster/files/save', {
                       path,
                       content,
                       expectedMtimeMs,
-                      force,
+                      ...options,
                     });
                     if (res.conflict) {
                       if (res.serverContent === undefined) showToast(res.error || 'The file changed outside GridHelm.');
@@ -389,8 +403,8 @@ export default function App() {
                     showToast(`Added note to ${path}`);
                   }}
                   onResolveConflict={async (path, resolution) => {
-                    await postAction('/api/cluster/files/resolve', { path, resolution });
-                    showToast(`Resolved conflict in ${path}`);
+                    const res = await postAction('/api/cluster/files/resolve', { path, resolution });
+                    showToast(res.ok ? `Resolved conflict in ${path}` : res.error || 'Could not resolve conflict');
                   }}
                   onSwitchBranch={async (branch, create) => {
                     const res = await postAction('/api/cluster/git/branch', { branch, create });
@@ -443,12 +457,6 @@ export default function App() {
                   }}
                   onCloneJob={(job) => {
                     setCloneSourceJob(job);
-                    setPartitionPreset(null);
-                    setSubmitModalOpen(true);
-                  }}
-                  onLaunchOnPartition={(partition) => {
-                    setCloneSourceJob(null);
-                    setPartitionPreset(partition);
                     setSubmitModalOpen(true);
                   }}
                   onJumpToSnapshot={handleJumpToSnapshot}
@@ -527,14 +535,14 @@ export default function App() {
 
       {/* Submit Job Modal */}
       <SubmitJobModal
-        key={`${submitModalOpen}-${cloneSourceJob?.id ?? 'new'}-${partitionPreset ?? 'def'}`}
+        key={`${submitModalOpen}-${cloneSourceJob?.id ?? 'new'}`}
         open={submitModalOpen}
+        localRun={state.connection.mode === 'local'}
         presets={state.presets}
         scripts={pyScripts.length > 0 ? pyScripts : ['train.py']}
         currentBranch={state.currentBranch}
         dirtyCount={state.dirtyPaths.length}
         initialClone={cloneSourceJob}
-        initialPartition={partitionPreset}
         onClose={() => setSubmitModalOpen(false)}
         onSavePreset={async (preset) => {
           await postAction('/api/cluster/presets/save', preset);

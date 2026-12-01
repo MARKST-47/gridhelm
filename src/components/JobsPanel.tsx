@@ -24,7 +24,6 @@ interface JobsPanelProps {
   onCancelJob: (job: SlurmJob) => Promise<void>;
   onResubmitJob: (job: SlurmJob) => Promise<void>;
   onCloneJob: (job: SlurmJob) => void;
-  onLaunchOnPartition: (partition: string) => void;
   onJumpToSnapshot: (snapshotId: string) => void;
   onCopyShareLink: (url: string) => void;
   notificationsEnabled: boolean;
@@ -118,7 +117,6 @@ export function JobsPanel({
   onCancelJob,
   onResubmitJob,
   onCloneJob,
-  onLaunchOnPartition,
   onJumpToSnapshot,
   onCopyShareLink,
   notificationsEnabled,
@@ -162,7 +160,6 @@ export function JobsPanel({
     [selectedJob]
   );
 
-  const freeGpus = state.gpus.filter((g) => g.allocatedJobId === null).length;
   const runningCount = state.jobs.filter((j) => j.state === 'RUNNING').length;
   const queuedCount = state.jobs.filter((j) => j.state === 'PENDING').length;
 
@@ -240,9 +237,9 @@ export function JobsPanel({
           </div>
         </div>
         <div className="px-4 py-3">
-          <div className="text-xs text-slate-500 dark:text-slate-400">Free GPUs</div>
-          <div className="text-xl font-semibold font-mono tabular-nums text-emerald-600 dark:text-emerald-400 mt-0.5">
-            {freeGpus} / {state.gpus.length}
+          <div className="text-xs text-slate-500 dark:text-slate-400">GPUs Detected</div>
+          <div className="text-xl font-semibold font-mono tabular-nums text-slate-950 dark:text-white mt-0.5">
+            {state.gpus.length}
           </div>
         </div>
         <div className="px-4 py-3">
@@ -298,7 +295,7 @@ export function JobsPanel({
               }`}
             >
               <Cpu className="w-3.5 h-3.5" />
-              <span>Free GPUs Map</span>
+              <span>GPU Utilization</span>
             </button>
           </div>
         </div>
@@ -329,8 +326,6 @@ export function JobsPanel({
         gpuNodes.length > 0 ? (
           <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-4">
             {gpuNodes.map(([node, devices]) => {
-              const partition = devices[0].partition;
-              const freeOnNode = devices.filter((d) => d.allocatedJobId === null).length;
               return (
                 <div key={node} className="glass-surface rounded-xl p-4 space-y-3">
                   <div className="flex items-center justify-between gap-2">
@@ -339,18 +334,9 @@ export function JobsPanel({
                         {node}
                       </h3>
                       <p className="text-xs text-slate-500 dark:text-slate-400">
-                        {partition} · {devices[0].model}
+                        {devices[0].model}
                       </p>
                     </div>
-                    {!windowsWorkspace && freeOnNode > 0 && (
-                      <button
-                        type="button"
-                        onClick={() => onLaunchOnPartition(partition)}
-                        className="glass-btn-primary px-2.5 py-1.5 text-xs cursor-pointer"
-                      >
-                        Use {freeOnNode} Free
-                      </button>
-                    )}
                   </div>
 
                   <div className="space-y-2.5">
@@ -363,18 +349,11 @@ export function JobsPanel({
                           <span className="font-mono font-medium text-slate-800 dark:text-slate-200">
                             GPU {gpu.index}
                           </span>
-                          <span className="font-mono text-[11px] text-slate-500 dark:text-slate-400 tabular-nums">
-                            {gpu.allocatedJobId
-                              ? `Job #${gpu.allocatedJobId} · ${gpu.allocatedUser}`
-                              : 'Available'}
-                          </span>
                         </div>
                         <div className="h-1.5 w-full rounded-full bg-slate-900/[0.07] dark:bg-white/[0.08] overflow-hidden">
                           <div
-                            className={`h-full rounded-full transition-all duration-300 ${
-                              gpu.allocatedJobId ? 'bg-blue-600 dark:bg-blue-400' : 'bg-emerald-500/40'
-                            }`}
-                            style={{ width: `${Math.max(4, gpu.utilizationPct)}%` }}
+                            className="h-full rounded-full bg-blue-600 dark:bg-blue-400 transition-all duration-300"
+                            style={{ width: `${gpu.utilizationPct}%` }}
                           />
                         </div>
                         <div className="flex items-center justify-between text-[11px] font-mono tabular-nums text-slate-500 dark:text-slate-400">
@@ -534,7 +513,9 @@ export function JobsPanel({
                   </span>
                   <JobStateLabel state={selectedJob.state} />
                   <span className="text-xs text-slate-500 dark:text-slate-400 font-mono">
-                    {selectedJob.partition} · {selectedJob.memoryGb}G RAM · {selectedJob.snapshotId}
+                    {selectedJob.runnerType === 'local-process'
+                      ? selectedJob.snapshotId
+                      : `${selectedJob.partition} · ${selectedJob.memoryGb}G RAM · ${selectedJob.snapshotId}`}
                   </span>
                 </div>
 
@@ -560,7 +541,7 @@ export function JobsPanel({
                           : 'text-slate-500 dark:text-slate-400'
                       }`}
                     >
-                      SLURM Script
+                      {selectedJob.runnerType === 'local-process' ? 'Entry Script' : 'Slurm Script'}
                     </button>
                     <button
                       type="button"
@@ -675,7 +656,7 @@ export function JobsPanel({
               {inspectorTab === 'script' && (
                 <div className="p-4">
                   <pre className="rounded-xl bg-slate-950 text-slate-100 p-4 font-mono text-xs leading-relaxed overflow-x-auto border border-slate-800">
-                    {selectedJob.slurmScript}
+                    {selectedJob.runnerType === 'local-process' ? selectedJob.script : selectedJob.slurmScript}
                   </pre>
                 </div>
               )}

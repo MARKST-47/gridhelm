@@ -11,7 +11,7 @@ interface SubmitJobModalProps {
   currentBranch: string;
   dirtyCount: number;
   initialClone?: SlurmJob | null;
-  initialPartition?: string | null;
+  localRun: boolean;
   onClose: () => void;
   onSavePreset: (preset: Omit<JobPreset, 'id'>) => Promise<void>;
   onSubmit: (payload: {
@@ -32,14 +32,14 @@ export function SubmitJobModal({
   currentBranch,
   dirtyCount,
   initialClone,
-  initialPartition,
+  localRun,
   onClose,
   onSavePreset,
   onSubmit,
 }: SubmitJobModalProps) {
   const [name, setName] = useState(initialClone ? `${initialClone.name}-v2` : 'train-run');
   const [script, setScript] = useState(initialClone?.script || scripts[0] || 'train.py');
-  const [partition, setPartition] = useState(initialPartition || initialClone?.partition || 'gpu-a100');
+  const [partition, setPartition] = useState(initialClone?.partition || 'gpu-a100');
   const [gpus, setGpus] = useState(initialClone?.gpus || 1);
   const [memoryGb, setMemoryGb] = useState(initialClone?.memoryGb || 64);
   const [timeLimit, setTimeLimit] = useState(initialClone?.timeLimit || '04:00:00');
@@ -49,13 +49,13 @@ export function SubmitJobModal({
   const [savingPreset, setSavingPreset] = useState(false);
 
   useEffect(() => {
-    if (scriptEditedManually) return;
+    if (localRun || scriptEditedManually) return;
     try {
       setCustomSlurm(makeSlurmScript(parseJobRequest({ name, script, partition, gpus, memoryGb, timeLimit })));
     } catch {
       setCustomSlurm('');
     }
-  }, [name, partition, gpus, memoryGb, timeLimit, script, scriptEditedManually]);
+  }, [name, partition, gpus, memoryGb, timeLimit, script, scriptEditedManually, localRun]);
 
   const applyPreset = (p: JobPreset) => {
     setScriptEditedManually(false);
@@ -70,7 +70,7 @@ export function SubmitJobModal({
     setSavingPreset(true);
     try {
       await onSavePreset({
-        name: `${gpus} GPU · ${timeLimit.slice(0, 2)}h ${partition === 'gpu-h100' ? 'H100' : 'A100'}`,
+        name: localRun ? script : `${gpus} GPU · ${timeLimit.slice(0, 2)}h ${partition === 'gpu-h100' ? 'H100' : 'A100'}`,
         script,
         partition,
         gpus,
@@ -91,11 +91,11 @@ export function SubmitJobModal({
       await onSubmit({
         name: name.trim(),
         script: script.trim(),
-        partition,
-        gpus,
-        memoryGb,
-        timeLimit,
-        customSlurm: scriptEditedManually ? customSlurm : undefined,
+        partition: localRun ? 'local' : partition,
+        gpus: localRun ? 1 : gpus,
+        memoryGb: localRun ? 64 : memoryGb,
+        timeLimit: localRun ? '04:00:00' : timeLimit,
+        customSlurm: !localRun && scriptEditedManually ? customSlurm : undefined,
       });
       onClose();
     } finally {
@@ -125,7 +125,7 @@ export function SubmitJobModal({
             <div className="flex items-center justify-between px-6 py-4 border-b border-slate-900/[0.08] dark:border-white/[0.08]">
               <div>
                 <h2 className="font-display text-base font-semibold text-slate-950 dark:text-white">
-                  Submit Job
+                  {localRun ? 'Run Local Python Job' : 'Submit Slurm Job'}
                 </h2>
                 <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
                   Branch {currentBranch} · {dirtyCount > 0 ? `${dirtyCount} uncommitted edits will be frozen into snapshot` : 'Clean HEAD snapshot'}
@@ -159,7 +159,7 @@ export function SubmitJobModal({
                       onClick={() => applyPreset(p)}
                       className="glass-btn px-3 py-1.5 text-xs cursor-pointer"
                     >
-                      {p.name}
+                      {localRun ? p.script : p.name}
                     </button>
                   ))}
                 </div>
@@ -195,62 +195,64 @@ export function SubmitJobModal({
                   </datalist>
                 </label>
 
-                <label className="block space-y-1.5">
-                  <span className="text-xs font-medium text-slate-700 dark:text-slate-300">Partition</span>
-                  <input
-                    list="slurm-partitions"
-                    value={partition}
-                    onChange={(e) => setPartition(e.target.value)}
-                    className="w-full px-3 py-2 text-sm rounded-lg bg-white/80 dark:bg-[#161D2B] border border-slate-900/10 dark:border-white/10 focus:outline-none focus:ring-2 focus:ring-blue-500/50"
-                  />
-                  <datalist id="slurm-partitions">
-                    <option value="gpu-a100">gpu-a100 (NVIDIA A100 80GB)</option>
-                    <option value="gpu-h100">gpu-h100 (NVIDIA H100 80GB)</option>
-                  </datalist>
-                </label>
-
-                <div className="grid grid-cols-3 gap-2">
+                {!localRun && <>
                   <label className="block space-y-1.5">
-                    <span className="text-xs font-medium text-slate-700 dark:text-slate-300">GPUs</span>
-                    <select
-                      value={gpus}
-                      onChange={(e) => setGpus(Number(e.target.value))}
-                      className="w-full px-2.5 py-2 text-sm font-mono rounded-lg bg-white/80 dark:bg-[#161D2B] border border-slate-900/10 dark:border-white/10 focus:outline-none focus:ring-2 focus:ring-blue-500/50"
-                    >
-                      {[1, 2, 4, 8].map((n) => (
-                        <option key={n} value={n}>
-                          {n}x
-                        </option>
-                      ))}
-                    </select>
-                  </label>
-                  <label className="block space-y-1.5">
-                    <span className="text-xs font-medium text-slate-700 dark:text-slate-300">RAM</span>
-                    <select
-                      value={memoryGb}
-                      onChange={(e) => setMemoryGb(Number(e.target.value))}
-                      className="w-full px-2.5 py-2 text-sm font-mono rounded-lg bg-white/80 dark:bg-[#161D2B] border border-slate-900/10 dark:border-white/10 focus:outline-none focus:ring-2 focus:ring-blue-500/50"
-                    >
-                      {[32, 64, 128, 256, 512].map((m) => (
-                        <option key={m} value={m}>
-                          {m}G
-                        </option>
-                      ))}
-                    </select>
-                  </label>
-                  <label className="block space-y-1.5">
-                    <span className="text-xs font-medium text-slate-700 dark:text-slate-300">Time</span>
+                    <span className="text-xs font-medium text-slate-700 dark:text-slate-300">Partition</span>
                     <input
-                      type="text"
-                      value={timeLimit}
-                      onChange={(e) => setTimeLimit(e.target.value)}
-                      className="w-full px-2.5 py-2 text-sm font-mono rounded-lg bg-white/80 dark:bg-white/[0.05] border border-slate-900/10 dark:border-white/10 focus:outline-none focus:ring-2 focus:ring-blue-500/50"
+                      list="slurm-partitions"
+                      value={partition}
+                      onChange={(e) => setPartition(e.target.value)}
+                      className="w-full px-3 py-2 text-sm rounded-lg bg-white/80 dark:bg-[#161D2B] border border-slate-900/10 dark:border-white/10 focus:outline-none focus:ring-2 focus:ring-blue-500/50"
                     />
+                    <datalist id="slurm-partitions">
+                      <option value="gpu-a100">gpu-a100 (NVIDIA A100 80GB)</option>
+                      <option value="gpu-h100">gpu-h100 (NVIDIA H100 80GB)</option>
+                    </datalist>
                   </label>
-                </div>
+
+                  <div className="grid grid-cols-3 gap-2">
+                    <label className="block space-y-1.5">
+                      <span className="text-xs font-medium text-slate-700 dark:text-slate-300">GPUs</span>
+                      <select
+                        value={gpus}
+                        onChange={(e) => setGpus(Number(e.target.value))}
+                        className="w-full px-2.5 py-2 text-sm font-mono rounded-lg bg-white/80 dark:bg-[#161D2B] border border-slate-900/10 dark:border-white/10 focus:outline-none focus:ring-2 focus:ring-blue-500/50"
+                      >
+                        {[1, 2, 4, 8].map((n) => (
+                          <option key={n} value={n}>
+                            {n}x
+                          </option>
+                        ))}
+                      </select>
+                    </label>
+                    <label className="block space-y-1.5">
+                      <span className="text-xs font-medium text-slate-700 dark:text-slate-300">RAM</span>
+                      <select
+                        value={memoryGb}
+                        onChange={(e) => setMemoryGb(Number(e.target.value))}
+                        className="w-full px-2.5 py-2 text-sm font-mono rounded-lg bg-white/80 dark:bg-[#161D2B] border border-slate-900/10 dark:border-white/10 focus:outline-none focus:ring-2 focus:ring-blue-500/50"
+                      >
+                        {[32, 64, 128, 256, 512].map((m) => (
+                          <option key={m} value={m}>
+                            {m}G
+                          </option>
+                        ))}
+                      </select>
+                    </label>
+                    <label className="block space-y-1.5">
+                      <span className="text-xs font-medium text-slate-700 dark:text-slate-300">Time</span>
+                      <input
+                        type="text"
+                        value={timeLimit}
+                        onChange={(e) => setTimeLimit(e.target.value)}
+                        className="w-full px-2.5 py-2 text-sm font-mono rounded-lg bg-white/80 dark:bg-white/[0.05] border border-slate-900/10 dark:border-white/10 focus:outline-none focus:ring-2 focus:ring-blue-500/50"
+                      />
+                    </label>
+                  </div>
+                </>}
               </div>
 
-              <div className="space-y-1.5">
+              {!localRun && <div className="space-y-1.5">
                 <div className="flex items-center justify-between">
                   <span className="text-xs font-medium text-slate-700 dark:text-slate-300">
                     Generated SLURM Script (Editable)
@@ -275,7 +277,7 @@ export function SubmitJobModal({
                   spellCheck={false}
                   className="w-full p-3.5 rounded-xl bg-slate-950 text-slate-100 text-xs font-mono leading-relaxed border border-slate-800 focus:outline-none focus:ring-2 focus:ring-blue-500/40"
                 />
-              </div>
+              </div>}
 
               <div className="flex flex-wrap items-center justify-between gap-3 pt-2 border-t border-slate-900/[0.08] dark:border-white/[0.08]">
                 <div className="flex items-center gap-2 text-xs text-slate-500 dark:text-slate-400">

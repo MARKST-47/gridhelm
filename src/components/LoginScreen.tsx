@@ -35,7 +35,7 @@ export function LoginScreen({ theme, onToggleTheme, onAuthenticated }: LoginScre
       const raw = sshTarget.trim();
       const atIdx = raw.indexOf('@');
       if (atIdx <= 0 || atIdx === raw.length - 1) {
-        setError('Enter SSH target as user@host (for example: user@login.cluster.edu).');
+        setError('Enter SSH target as user@host (for example: user@login.cluster.example).');
         return;
       }
       const parsedUser = raw.slice(0, atIdx).trim();
@@ -155,7 +155,7 @@ export function LoginScreen({ theme, onToggleTheme, onAuthenticated }: LoginScre
                     type="text"
                     value={sshTarget}
                     onChange={(e) => setSshTarget(e.target.value)}
-                    placeholder="user@login.cluster.edu"
+                    placeholder="user@login.cluster.example"
                     required
                     autoComplete="username"
                     className="w-full px-3 py-2 text-sm font-mono rounded-lg bg-white/80 dark:bg-white/[0.05] border border-slate-900/10 dark:border-white/10 focus:outline-none focus:ring-2 focus:ring-blue-500/45"
