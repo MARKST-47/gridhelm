@@ -19,13 +19,14 @@ Local Folder mode uses the server process's filesystem and Git permissions.
 
 - **Local Folder** opens a directory on the machine running GridHelm. Enter a
   username and the folder path. Local jobs need Python 3 on PATH, and Git
-  operations need Git on that machine.
+  operations need Git on that machine. Local Folder runs Python directly.
+  Use SSH Cluster for Slurm jobs, even if Slurm is installed locally.
 
 ## Connect to a cluster
 
 1. **Connect to your university VPN** if you normally need it for SSH. Run
    GridHelm on the machine connected to the VPN. Use the same SSH address you
-   use in your terminal, such as `user@login.cluster.edu`.
+   use in your terminal, such as `user@login.cluster.example`.
 2. **Find your project folder on the cluster.** SSH in as usual, go to the
    directory with your code, and run `pwd`. Copy the full path it prints.
    GridHelm uses that folder to browse your files and run jobs. Then type
@@ -35,19 +36,20 @@ Local Folder mode uses the server process's filesystem and Git permissions.
    folder where it downloaded, then run these commands with your SSH address:
 
    ```sh
-   ssh user@login.cluster.edu "mkdir -p ~/bin"
-   scp cluster_agent.py user@login.cluster.edu:bin/cluster_agent.py
+   ssh user@login.cluster.example "mkdir -p ~/bin"
+   scp cluster_agent.py user@login.cluster.example:bin/cluster_agent.py
    ```
 
    GridHelm starts the agent over SSH with the server's `python3`. Use Python 3,
    version 3.8 or later. Python 3.14 is included. To check which version GridHelm
-   will use, run `ssh user@login.cluster.edu python3 --version` from your machine.
-   Copy the latest script again after updating GridHelm.
+   will use, run `ssh user@login.cluster.example python3 --version` from your machine.
+   Copy the latest script again after updating GridHelm, including when using
+   Local Sync or resolving Git conflicts over SSH.
 4. **Sign in.** Pick **SSH Cluster**, enter your SSH address in **SSH Target**,
    paste the path from `pwd` into **Worktree Path**, and click **Connect**.
 
 GridHelm uses key-based SSH without login prompts. To check whether that works,
-run `ssh -o BatchMode=yes user@login.cluster.edu true` from your machine.
+run `ssh -o BatchMode=yes user@login.cluster.example true` from your machine.
 If it fails, your terminal login may depend on an interactive password or MFA
 prompt that GridHelm cannot answer.
 
@@ -55,7 +57,7 @@ prompt that GridHelm cannot answer.
 
 Windows OpenSSH can open a remote workspace for file editing and Git. Install
 Python 3.8 or newer on Windows and confirm that
-`ssh username@192.168.1.10 python --version` works from your Mac. For Git
+`ssh username@192.0.2.10 python --version` works from your Mac. For Git
 operations, Git for Windows must also be on the SSH account's PATH.
 
 Download the current `cluster_agent.py` from the GridHelm sign-in screen.
@@ -63,7 +65,7 @@ If it downloaded to your Mac's Downloads folder, upload it straight to your
 Windows home folder:
 
 ```sh
-scp ~/Downloads/cluster_agent.py username@192.168.1.10:cluster_agent.py
+scp ~/Downloads/cluster_agent.py username@192.0.2.10:cluster_agent.py
 ```
 
 In **SSH Cluster**, use the same SSH target and enter a full Windows path such
@@ -72,6 +74,8 @@ SSH authentication must work without an interactive prompt. Job submission
 requires a Slurm cluster.
 
 ## Jobs and Git
+
+GPU utilization comes from NVIDIA devices on the connected machine. It does not measure scheduler availability.
 
 GridHelm gives each Slurm submission a fresh working copy of its code snapshot.
 Reference datasets and environments with explicit paths because snapshots omit
