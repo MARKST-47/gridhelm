@@ -108,6 +108,8 @@ test('production protects workspace requests and sets a browser script policy', 
   assert.ok(policy);
   assert.ok(policy.includes("script-src 'self'"));
   assert.ok(policy.includes("frame-ancestors 'none'"));
+  assert.ok(policy.includes("style-src 'self' 'unsafe-inline'"));
+  assert.ok(policy.includes("font-src 'self'"));
 
   await request('/api/auth/logout', token, {});
   assert.equal((await fetch(url, { headers })).status, 401);
