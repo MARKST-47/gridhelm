@@ -7,11 +7,12 @@ import path from 'node:path';
 import test, { type TestContext } from 'node:test';
 import { setTimeout as delay } from 'node:timers/promises';
 import { enforceLocalSnapshotBudget, prepareLocalSnapshot } from '../localSnapshot.ts';
+import { CLUSTER_AGENT_PY } from '../src/data/agentScript.ts';
 import type { ClusterState, ExperimentRun, SlurmJob } from '../src/types/cluster.ts';
 
 const origin = 'http://127.0.0.1:3000';
 
-async function startServer(t: TestContext, options: { restrictPath?: boolean; controlledClock?: boolean } = {}) {
+async function startServer(t: TestContext, options: { restrictPath?: boolean; controlledClock?: boolean; pathPrefix?: string } = {}) {
   const parent = await fs.mkdtemp(path.join(os.tmpdir(), 'gridhelm-local-run-test-'));
   const workspace = path.join(parent, 'workspace');
   const emptyPath = path.join(parent, 'empty-path');
@@ -24,6 +25,7 @@ async function startServer(t: TestContext, options: { restrictPath?: boolean; co
     }
     env.PATH = emptyPath;
   }
+  if (options.pathPrefix) env.PATH = options.pathPrefix + path.delimiter + (env.PATH || '');
   const args = ['--import', 'tsx'];
   if (options.controlledClock) {
     const clock = [
@@ -109,6 +111,83 @@ test('production protects workspace requests and sets a browser script policy', 
 
   await request('/api/auth/logout', token, {});
   assert.equal((await fetch(url, { headers })).status, 401);
+});
+
+test('local and SSH agent resolutions preserve indentation and stage only the resolved file', { timeout: 15000 }, async (t) => {
+  const { workspace } = await startServer(t);
+  const git = (...args: string[]) => execFileSync('git', [
+    '-c', 'user.name=Test', '-c', 'user.email=test@example.invalid', '-c', 'core.autocrlf=false', ...args,
+  ], {
+    cwd: workspace, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'],
+  });
+  const file = path.join(workspace, 'code.py');
+  git('init', '-b', 'main');
+  await fs.writeFile(file, '    base\n    end\n\n');
+  git('add', 'code.py');
+  git('commit', '-m', 'base');
+  git('switch', '-c', 'incoming');
+  await fs.writeFile(file, '    theirs\n    end\n\n');
+  git('commit', '-am', 'incoming');
+  git('switch', 'main');
+  await fs.writeFile(file, '    ours\n    end\n\n');
+  git('commit', '-am', 'current');
+
+  assert.throws(() => git('merge', 'incoming'));
+  const token = await login(workspace);
+  const state = await request<ClusterState>('/api/cluster/state', token);
+  assert.equal(state.activeFile?.content, '    ours\n    end\n\n');
+  await request('/api/cluster/files/resolve', token, { path: 'code.py', resolution: 'incoming' });
+  assert.equal(git('ls-files', '--unmerged', '--', 'code.py'), '');
+  assert.equal(git('show', ':code.py'), '    theirs\n    end\n\n');
+
+  git('merge', '--abort');
+  const legacy = path.join(workspace, 'legacy.txt');
+  git('switch', '-c', 'legacy-base');
+  await fs.writeFile(legacy, Buffer.from('base\ncafé\n', 'latin1'));
+  git('add', 'legacy.txt');
+  git('commit', '-m', 'legacy base');
+  git('switch', '-c', 'legacy-incoming');
+  await fs.writeFile(legacy, Buffer.from('incoming\ncafé\n', 'latin1'));
+  git('commit', '-am', 'legacy incoming');
+  git('switch', 'legacy-base');
+  await fs.writeFile(legacy, Buffer.from('current\ncafé\n', 'latin1'));
+  git('commit', '-am', 'legacy current');
+  assert.throws(() => git('merge', 'legacy-incoming'));
+  await request('/api/cluster/files/resolve', token, { path: 'legacy.txt', resolution: 'both' });
+  assert.deepEqual(await fs.readFile(legacy), Buffer.from('current\nincoming\ncafé\n', 'latin1'));
+
+  git('merge', '--abort');
+  git('switch', 'main');
+  assert.throws(() => git('merge', 'incoming'));
+  await fs.writeFile(path.join(workspace, 'already-staged.txt'), 'leave this alone\n');
+  git('add', 'already-staged.txt');
+  const response = execFileSync(process.platform === 'win32' ? 'python' : 'python3', ['-c', CLUSTER_AGENT_PY], {
+    env: { ...process.env, GRIDHELM_WORKSPACE: workspace },
+    encoding: 'utf8',
+    input: JSON.stringify({ id: 1, method: 'resolve_conflict', params: { path: 'code.py', resolution: 'both' } }) + '\n',
+  });
+  assert.equal(JSON.parse(response).result?.ok, true, response);
+  assert.equal(git('ls-files', '--unmerged', '--', 'code.py'), '');
+  assert.equal(git('show', ':code.py'), '    ours\n    theirs\n    end\n\n');
+  assert.equal(git('show', ':already-staged.txt'), 'leave this alone\n');
+});
+
+test('Local Folder runs a tracked Python job even if Slurm commands are installed', {
+  skip: process.platform === 'win32', timeout: 15000,
+}, async (t) => {
+  const tools = await fs.mkdtemp(path.join(os.tmpdir(), 'gridhelm-local-tools-'));
+  t.after(() => fs.rm(tools, { recursive: true, force: true }));
+  await fs.writeFile(path.join(tools, 'squeue'), '#!/bin/sh\nprintf "slurm test\\n"\n', { mode: 0o700 });
+  await fs.writeFile(path.join(tools, 'sbatch'), '#!/bin/sh\nprintf "123\\n"\n', { mode: 0o700 });
+  const { workspace } = await startServer(t, { pathPrefix: tools });
+  await fs.writeFile(path.join(workspace, 'train.py'), 'print("local")\n');
+  const token = await login(workspace);
+  const job = await submit(token);
+  assert.match(job.id, /^local-/);
+  assert.equal((await waitForJob(token, job.id)).state, 'COMPLETED');
+  const state = await request<ClusterState>('/api/cluster/state', await login(workspace));
+  assert.equal(state.connection.slurmAvailable, false);
+  assert.equal(state.runs.find((run) => run.jobId === job.id)?.status, 'FINISHED');
 });
 
 test('a local Python startup failure leaves the server and failure record available', { timeout: 15000 }, async (t) => {

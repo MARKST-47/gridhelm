@@ -3,7 +3,7 @@ import test from 'node:test';
 import { createElement } from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { readActionResponse } from '../src/App';
-import { CodePanel, getLocalFileHandle } from '../src/components/CodePanel';
+import { CodePanel, getLocalFileHandle, readSyncText } from '../src/components/CodePanel';
 import { AgentModal } from '../src/components/AgentModal';
 import type { ClusterState } from '../src/types/cluster';
 
@@ -50,6 +50,13 @@ test('a failed HTTP response cannot be displayed as a successful job action', as
   });
 });
 
+test('Local Sync accepts lossless UTF-8 and skips binary files', async () => {
+  assert.equal(await readSyncText(new Blob(['\uFEFF  café\r\n'])), '\uFEFF  café\r\n');
+  assert.equal(await readSyncText(new Blob([Uint8Array.of(137, 80, 78, 71)])), null);
+  assert.equal(await readSyncText(new Blob(['text\0binary'])), null);
+  assert.equal(await readSyncText(new Blob(['a'.repeat(2 * 1024 * 1024 + 1)])), null);
+});
+
 test('resubmission preserves the returned job ID and warning', async () => {
   const response = Response.json({ ok: true, job: { id: '352' }, warning: 'History has not caught up' });
   const result = await readActionResponse(response);
@@ -86,6 +93,7 @@ test('changed files start unselected in the commit controls', () => {
   const asyncNoop = async () => {};
   const markup = renderToStaticMarkup(createElement(CodePanel, {
     state, currentDir: '.', inspectedSnapshotId: null,
+    drafts: new Map(), setDrafts: noop,
     onClearInspectedSnapshot: noop, onOpenFolder: asyncNoop, onSelectFile: asyncNoop,
     onCreateFile: asyncNoop, onSaveFile: async () => ({}), onAddFileNote: asyncNoop,
     onResolveConflict: asyncNoop, onSwitchBranch: asyncNoop, onSwitchMode: asyncNoop,

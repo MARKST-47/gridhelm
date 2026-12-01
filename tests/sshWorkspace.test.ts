@@ -60,6 +60,47 @@ test('editing existing agent files preserves their line endings', (t) => {
   assert.equal(fs.readFileSync(path.join(root, 'unix.txt'), 'utf8'), 'one\nchanged\n');
 });
 
+test('agent sync copies source line endings and still checks the destination revision', (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'gridhelm-exact-sync-'));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const file = path.join(root, 'text.txt');
+  fs.writeFileSync(file, 'original\r\n');
+  const input = [
+    { id: 1, method: 'sync_file', params: { path: 'text.txt', content: 'first\nsecond\r\n' } },
+    { id: 2, method: 'sync_file', params: { path: 'text.txt', content: 'stale\n', expectedMtimeMs: 1 } },
+  ].map((request) => JSON.stringify(request)).join('\n') + '\n';
+  const agent = spawnSync(process.platform === 'win32' ? 'python' : 'python3', ['-c', CLUSTER_AGENT_PY], {
+    env: { ...process.env, GRIDHELM_WORKSPACE: root }, input, encoding: 'utf8',
+  });
+  assert.equal(agent.status, 0, agent.stderr);
+  const [saved, rejected] = agent.stdout.trim().split('\n').map((line) => JSON.parse(line).result);
+  assert.equal(saved?.ok, true);
+  assert.equal(rejected?.conflict, true);
+  assert.equal(fs.readFileSync(file, 'utf8'), 'first\nsecond\r\n');
+});
+
+test('agent conflict resolution stops before the next Git command if its budget expired', (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'gridhelm-merge-deadline-'));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const code = [
+    CLUSTER_AGENT_PY.replace(/if __name__ == "__main__":\s*main\(\)/, ''),
+    'from unittest.mock import patch',
+    'with patch.object(time, "monotonic", side_effect=[10, 11, 40]), patch("__main__.run_cmd", return_value=(0, "ours", "")) as git:',
+    '    try:',
+    '        resolve_conflict("code.py", "both")',
+    '    except ValueError as error:',
+    '        assert "deadline" in str(error)',
+    '    else:',
+    '        raise AssertionError("Expected resolution to stop")',
+    '    assert git.call_count == 1',
+    '    assert git.call_args.kwargs["timeout"] == 15',
+  ].join('\n');
+  const agent = spawnSync(process.platform === 'win32' ? 'python' : 'python3', ['-c', code], {
+    env: { ...process.env, GRIDHELM_WORKSPACE: root }, encoding: 'utf8',
+  });
+  assert.equal(agent.status, 0, agent.stderr);
+});
+
 test('the agent hides private metadata and refuses linked directories', (t) => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'gridhelm-file-boundary-'));
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
