@@ -1,6 +1,7 @@
 import express from 'express';
 import http from 'http';
 import path from 'path';
+import os from 'os';
 import fs from 'fs';
 import crypto from 'crypto';
 import net from 'net';
@@ -45,8 +46,8 @@ const MAX_EDITOR_BYTES = 2 * 1024 * 1024;
 const PRODUCTION_CSP = [
   "default-src 'none'",
   "script-src 'self'",
-  "style-src 'self' 'unsafe-inline' https://fonts.googleapis.com",
-  "font-src 'self' https://fonts.gstatic.com",
+  "style-src 'self' 'unsafe-inline'",
+  "font-src 'self'",
   "img-src 'self' data:",
   "connect-src 'self'",
   "base-uri 'none'",
@@ -357,10 +358,14 @@ function callAgent(session: SessionContext, method: string, params: Record<strin
     }
     const id = ++session.rpcSeq;
     const submitsJob = method === 'sbatch' || method === 'resubmit_job';
+    const resolvesConflict = method === 'resolve_conflict';
+    // The conflict resolver has a 25 s Git budget. Allow time for SSH to deliver its reply.
     const timer = setTimeout(() => {
       session.pendingRpc.delete(id);
-      reject(new Error(submitsJob ? 'Slurm submission timed out. Check the queue before retrying.' : 'Agent RPC timed out on ' + method));
-    }, method === 'create_snapshot' ? 120000 : submitsJob ? 25000 : 10000);
+      reject(new Error(resolvesConflict
+        ? 'Merge outcome is unconfirmed. GridHelm will refresh Git status.'
+        : submitsJob ? 'Slurm submission timed out. Check the queue before retrying.' : 'Agent RPC timed out on ' + method));
+    }, method === 'create_snapshot' ? 120000 : resolvesConflict ? 35000 : submitsJob ? 25000 : 10000);
 
     session.pendingRpc.set(id, {
       resolve: (val) => resolve((val as Record<string, unknown>) || {}),
@@ -369,28 +374,6 @@ function callAgent(session: SessionContext, method: string, params: Record<strin
     });
     session.sshProcess.stdin.write(JSON.stringify({ id, method, params }) + '\n');
   });
-}
-
-function mergeLineContent(current: string, incoming: string): string {
-  const curLines = current.split('\n');
-  const incLines = incoming.split('\n');
-  const merged: string[] = [];
-  const maxLen = Math.max(curLines.length, incLines.length);
-  for (let i = 0; i < maxLen; i++) {
-    const c = curLines[i];
-    const n = incLines[i];
-    if (c !== undefined && n !== undefined) {
-      merged.push(c);
-      if (c !== n && !curLines.includes(n)) {
-        merged.push(n);
-      }
-    } else if (c !== undefined) {
-      merged.push(c);
-    } else if (n !== undefined) {
-      merged.push(n);
-    }
-  }
-  return merged.join('\n');
 }
 
 // ---------- Local .hub/ Persistence Helpers ----------
@@ -524,19 +507,7 @@ function loadLocalHubState(rootDir: string): {
     } catch {}
   }
 
-  const defaultPresets: JobPreset[] = [
-    {
-      id: 'preset-default-1',
-      name: '1 GPU · 4h Standard',
-      script: 'train.py',
-      partition: 'gpu-a100',
-      gpus: 1,
-      gpuType: 'A100-80GB',
-      memoryGb: 64,
-      timeLimit: '04:00:00',
-    },
-  ];
-  const presets = readJsonSafe<JobPreset[]>(path.join(hub, 'presets.json'), defaultPresets);
+  const presets = readJsonSafe<JobPreset[]>(path.join(hub, 'presets.json'), []);
   const snapshots = readJsonSafe<CodeSnapshot[]>(path.join(hub, 'snapshots.json'), []);
   const legacyRuns = readJsonSafe<ExperimentRun[]>(path.join(hub, 'runs.json'), []);
   const runDirectory = hubFile(rootDir, 'runs');
@@ -610,10 +581,10 @@ function persistLocalRun(rootDir: string, run: ExperimentRun) {
 
 // ---------- Local Git & Filesystem Helpers ----------
 
-async function runExec(cmd: string, args: string[], cwd: string): Promise<{ ok: boolean; stdout: string; stderr: string }> {
+async function runExec(cmd: string, args: string[], cwd: string, trim = true): Promise<{ ok: boolean; stdout: string; stderr: string }> {
   try {
     const { stdout, stderr } = await execFileAsync(cmd, args, { cwd, timeout: 12000, maxBuffer: 4 * 1024 * 1024 });
-    return { ok: true, stdout: stdout.trim(), stderr: stderr.trim() };
+    return { ok: true, stdout: trim ? stdout.trim() : stdout, stderr: stderr.trim() };
   } catch (err: unknown) {
     const e = err as { stdout?: string; stderr?: string; message?: string };
     return {
@@ -661,9 +632,9 @@ async function readLocalWorkspaceFile(
   const content = readEditorText(target);
   if (content === undefined) throw new Error('Only regular files up to 2 MB can be opened in the editor');
   const [headRes, oursRes, theirsRes] = await Promise.all([
-    runExec('git', ['show', 'HEAD:' + relPath], rootDir),
-    runExec('git', ['show', ':2:' + relPath], rootDir),
-    runExec('git', ['show', ':3:' + relPath], rootDir),
+    runExec('git', ['show', 'HEAD:' + relPath], rootDir, false),
+    runExec('git', ['show', ':2:' + relPath], rootDir, false),
+    runExec('git', ['show', ':3:' + relPath], rootDir, false),
   ]);
   const hasConflict = oursRes.ok && theirsRes.ok;
 
@@ -756,49 +727,7 @@ async function getLocalGitOverview(rootDir: string): Promise<{
   return { currentBranch, branches, dirtyPaths, conflictPaths, commits, incomingUpdate };
 }
 
-async function queryLocalSlurmAndGpus(): Promise<{
-  slurmAvailable: boolean;
-  slurmVersion: string;
-  jobs: SlurmJob[];
-  gpus: GpuDevice[];
-}> {
-  const sqVer = await runExec('squeue', ['--version'], process.cwd());
-  let jobs: SlurmJob[] = [];
-  if (sqVer.ok) {
-    const sq = await runExec('squeue', ['-h', '-o', '%i|%j|%u|%T|%M|%l|%D|%R|%P|%S'], process.cwd());
-    if (sq.ok && sq.stdout) {
-      jobs = sq.stdout
-        .split('\n')
-        .filter(Boolean)
-        .map((line) => {
-          const p = line.split('|');
-          return {
-            id: p[0] || '',
-            name: p[1] || 'job',
-            user: p[2] || '',
-            script: 'train.py',
-            partition: p[8] || 'gpu',
-            gpus: 1,
-            gpuType: 'GPU',
-            memoryGb: 64,
-            timeLimit: p[5] || '04:00:00',
-            state: (['RUNNING', 'PENDING', 'COMPLETED', 'FAILED', 'CANCELLED'].includes(p[3]) ? p[3] : 'PENDING') as SlurmJob['state'],
-            node: p[7] || '—',
-            runtime: p[4] || '00:00:00',
-            runtimeSeconds: 0,
-            estimatedStart: p[9] || '—',
-            submittedAt: 'SLURM',
-            snapshotId: 'live-slurm',
-            mlflowRunId: '',
-            runnerType: 'slurm',
-            progress: null,
-            logs: [],
-            slurmScript: '# Managed by cluster SLURM scheduler',
-          };
-        });
-    }
-  }
-
+async function queryLocalGpus(): Promise<GpuDevice[]> {
   let gpus: GpuDevice[] = [];
   const smi = await runExec(
     'nvidia-smi',
@@ -813,7 +742,6 @@ async function queryLocalSlurmAndGpus(): Promise<{
         const c = line.split(',').map((s) => s.trim());
         return {
           node: 'localhost',
-          partition: 'local-gpu',
           index: Number(c[0]) || 0,
           model: c[1] || 'NVIDIA GPU',
           utilizationPct: Number(c[2]) || 0,
@@ -822,18 +750,11 @@ async function queryLocalSlurmAndGpus(): Promise<{
           tempC: Math.round(Number(c[5]) || 0),
           powerW: Math.round(Number(c[6]) || 0),
           maxPowerW: Math.round(Number(c[7]) || 300),
-          allocatedJobId: null,
-          allocatedUser: null,
         };
       });
   }
 
-  return {
-    slurmAvailable: sqVer.ok,
-    slurmVersion: sqVer.ok ? sqVer.stdout : 'Local Python Runner (no SLURM)',
-    jobs,
-    gpus,
-  };
+  return gpus;
 }
 
 async function initWorkspaceIfEmpty(rootDir: string, user: string) {
@@ -869,7 +790,7 @@ async function refreshLocalState(session: SessionContext) {
   const rootDir = session.state.connection.worktreePath;
   const started = Date.now();
   const entries = listLocalFolder(rootDir, session.currentDir);
-  const [git, sys] = await Promise.all([getLocalGitOverview(rootDir), queryLocalSlurmAndGpus()]);
+  const [git, gpus] = await Promise.all([getLocalGitOverview(rootDir), queryLocalGpus()]);
   const hub = loadLocalHubState(rootDir);
 
   session.state.entries = entries;
@@ -884,15 +805,14 @@ async function refreshLocalState(session: SessionContext) {
   session.state.presets = hub.presets;
   session.state.snapshots = hub.snapshots;
   session.state.runs = hub.runs;
-  session.state.gpus = sys.gpus;
-  session.state.connection.slurmAvailable = sys.slurmAvailable;
-  session.state.connection.slurmVersion = sys.slurmVersion;
+  session.state.gpus = gpus;
+  session.state.connection.slurmVersion = 'Local Python Runner';
 
   const localJobs = new Map(localJobsFor(session).map(({ job }) => [job.id, job]));
   for (const job of session.state.jobs) {
     if (job.runnerType === 'local-process' && !localJobs.has(job.id)) localJobs.set(job.id, job);
   }
-  session.state.jobs = [...localJobs.values(), ...(sys.slurmAvailable ? sys.jobs : [])];
+  session.state.jobs = [...localJobs.values()];
 
   if (!session.selectedFilePath) {
     const firstFile = entries.find((e) => !e.isDir);
@@ -1098,7 +1018,6 @@ async function refreshSshQueue(session: SessionContext) {
   if (Array.isArray(smiRes.gpus)) {
     session.state.gpus = (smiRes.gpus as Array<Record<string, unknown>>).map((g) => ({
       node: session.state.connection.host,
-      partition: 'cluster-gpu',
       index: Number(g.index) || 0,
       model: String(g.model || 'GPU'),
       utilizationPct: Number(g.utilizationPct) || 0,
@@ -1107,8 +1026,6 @@ async function refreshSshQueue(session: SessionContext) {
       tempC: Number(g.tempC) || 0,
       powerW: Number(g.powerW) || 0,
       maxPowerW: Number(g.maxPowerW) || 400,
-      allocatedJobId: null,
-      allocatedUser: null,
     }));
   }
 
@@ -1484,12 +1401,10 @@ function launchLocalSubprocessJob(session: SessionContext, job: SlurmJob, snapDi
 
 function analyzeSlurmFailure(
   job: SlurmJob | undefined,
-  question: string,
-  gpus: GpuDevice[]
+  question: string
 ): { category: string; analysis: string } {
   const logText = (job?.logs || []).join('\n');
   const qLower = question.toLowerCase();
-  const freeGpus = gpus.filter((g) => g.allocatedJobId === null).length;
 
   if (
     logText.includes('OutOfMemoryError') ||
@@ -1504,7 +1419,7 @@ function analyzeSlurmFailure(
       analysis: [
         `1. Plain-English Cause: GPU VRAM was exhausted during forward/backward activation storage${allocNote}.`,
         `2. Immediate Fix: Halve per-GPU batch_size and double grad_accum or enable gradient checkpointing and bf16 mixed precision.`,
-        `3. Cluster Option: Currently ${freeGpus} GPU(s) report free — use "Clone" to adjust memory or GPU count.`,
+        `3. Scheduler option: Use "Clone" to adjust the job resources, if supported by your cluster.`,
       ].join('\n\n'),
     };
   }
@@ -1569,7 +1484,6 @@ function analyzeSlurmFailure(
       category: 'Queued in Scheduler',
       analysis: [
         `1. Queue Status: Job #${job.id} is waiting for ${job.gpus}x ${job.gpuType} on ${job.partition} (${job.estimatedStart}).`,
-        `2. Cluster Availability: Currently ${freeGpus} GPU(s) are free.`,
       ].join('\n\n'),
     };
   }
@@ -1893,9 +1807,10 @@ post('/api/cluster/files/create', requireAuth, async (req, res) => {
 
 post('/api/cluster/files/save', requireAuth, async (req, res) => {
   const session = getCtx(req);
-  const { path: filePath, content, expectedMtimeMs, force } = req.body ?? {};
+  const { path: filePath, content, expectedMtimeMs, force, sync } = req.body ?? {};
   if (typeof filePath !== 'string' || typeof content !== 'string' ||
-      (expectedMtimeMs !== undefined && !Number.isFinite(expectedMtimeMs))) {
+      (expectedMtimeMs !== undefined && !Number.isFinite(expectedMtimeMs)) ||
+      (sync === true && (force === true || !Number.isFinite(expectedMtimeMs)))) {
     res.status(400).json({ error: 'Invalid file path or content' });
     return;
   }
@@ -1903,7 +1818,8 @@ post('/api/cluster/files/save', requireAuth, async (req, res) => {
 
   try {
     if (session.mode === 'ssh') {
-      const result = await callAgent(session, 'write_file', {
+      const method = sync === true ? 'sync_file' : 'write_file';
+      const result = await callAgent(session, method, {
         path: filePath,
         content,
         expectedMtimeMs: expectedRevision,
@@ -1911,6 +1827,11 @@ post('/api/cluster/files/save', requireAuth, async (req, res) => {
       if (result.conflict) {
         res.status(409).json(result);
         return;
+      }
+      if (!result.ok) {
+        throw new Error(result.error === 'Unknown method: sync_file'
+          ? 'Update cluster_agent.py on the server and reconnect before using Local Sync.'
+          : String(result.error || 'Could not save the file.'));
       }
       await refreshSshState(session).catch(() => {});
       broadcastState(session);
@@ -2000,36 +1921,55 @@ post('/api/cluster/files/resolve', requireAuth, async (req, res) => {
   }
 
   try {
+    if (isProtectedGitPath(filePath)) throw new Error('Private workspace files cannot be staged through GridHelm.');
     if (session.mode === 'ssh') {
-      const f = await callAgent(session, 'read_file', { path: filePath });
-      let resolved = String(f.content || '');
-      if (resolution === 'incoming' && typeof f.incomingContent === 'string') {
-        resolved = f.incomingContent;
-      } else if (resolution === 'both' && typeof f.incomingContent === 'string') {
-        resolved = mergeLineContent(resolved, f.incomingContent);
+      const result = await callAgent(session, 'resolve_conflict', { path: filePath, resolution });
+      if (!result.ok) {
+        throw new Error(result.error === 'Unknown method: resolve_conflict'
+          ? 'Update cluster_agent.py on the server and reconnect before resolving conflicts.'
+          : String(result.error || 'Could not stage the resolved file.'));
       }
-      await callAgent(session, 'write_file', { path: filePath, content: resolved, expectedMtimeMs: null });
-      await refreshSshState(session);
+      await refreshSshState(session).catch(() => { session.nextWorkspaceRefresh = 0; });
     } else {
       const rootDir = session.state.connection.worktreePath;
       const target = resolveSafeWorkspacePath(rootDir, filePath);
-      const oursRes = await runExec('git', ['show', `:2:${filePath}`], rootDir);
-      const theirsRes = await runExec('git', ['show', `:3:${filePath}`], rootDir);
-      const curText = oursRes.ok ? oursRes.stdout : fs.readFileSync(target, 'utf8');
-      let resolved = curText;
-      if (resolution === 'incoming' && theirsRes.ok) {
-        resolved = theirsRes.stdout;
-      } else if (resolution === 'both' && theirsRes.ok) {
-        resolved = mergeLineContent(curText, theirsRes.stdout);
+      const index = await runExec('git', ['--literal-pathspecs', 'ls-files', '--unmerged', '-z', '--', filePath], rootDir, false);
+      if (!index.ok) throw new Error(index.stderr || 'Could not read the Git index.');
+      const stages = new Set(index.stdout.split('\0').flatMap((entry) => {
+        const header = /^\d+ [a-f0-9]+ ([123])\t/.exec(entry);
+        return header && entry.slice(header[0].length) === filePath ? [header[1]] : [];
+      }));
+      if (!stages.has('2') || !stages.has('3')) throw new Error('This file no longer has both sides of a conflict.');
+      if (resolution === 'both') {
+        const gitBytes = async (...args: string[]) => (await execFileAsync('git', args, {
+          cwd: rootDir, encoding: 'buffer', timeout: 12000, maxBuffer: 4 * 1024 * 1024,
+        })).stdout;
+        const contents = await Promise.all([
+          gitBytes('show', ':2:' + filePath),
+          stages.has('1') ? gitBytes('show', ':1:' + filePath) : Buffer.alloc(0),
+          gitBytes('show', ':3:' + filePath),
+        ]);
+        const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'gridhelm-merge-'));
+        try {
+          const inputs = ['ours', 'base', 'theirs'].map((name) => path.join(dir, name));
+          contents.forEach((content, i) => fs.writeFileSync(inputs[i], content));
+          fs.writeFileSync(target, await gitBytes('merge-file', '--union', '-p', ...inputs));
+        } finally {
+          fs.rmSync(dir, { recursive: true, force: true });
+        }
+      } else {
+        const checkedOut = await runExec('git', ['--literal-pathspecs', 'checkout', resolution === 'incoming' ? '--theirs' : '--ours', '--', filePath], rootDir);
+        if (!checkedOut.ok) throw new Error(checkedOut.stderr || 'Could not check out the chosen side.');
       }
-      fs.writeFileSync(target, resolved, 'utf8');
-      await runExec('git', ['add', filePath], rootDir);
+      const staged = await runExec('git', ['--literal-pathspecs', 'add', '--', filePath], rootDir);
+      if (!staged.ok) throw new Error(staged.stderr || 'Could not stage the resolved file.');
       appendActivityLocal(session, session.state.connection.user, 'resolved merge conflict in', filePath, 'code', filePath);
       await refreshLocalState(session);
     }
     broadcastState(session);
     res.json({ ok: true, state: session.state });
   } catch (err: unknown) {
+    if (session.mode === 'ssh') session.nextWorkspaceRefresh = 0;
     res.status(500).json({ error: err instanceof Error ? err.message : 'Conflict resolution failed' });
   }
 });
@@ -2211,10 +2151,10 @@ post('/api/cluster/jobs/submit', requireAuth, async (req, res) => {
   const { name, script: cleanScript, partition: cleanPartition, gpus: gpuCount, memoryGb: mem, timeLimit, customSlurm } = request;
   const gpuType = cleanPartition === 'gpu-h100' ? 'H100-80GB' : cleanPartition === 'gpu-a100' ? 'A100-80GB' : 'GPU';
   const snapId = 'snap-' + crypto.randomBytes(8).toString('hex');
-  const generatedScript = customSlurm.trim() ? customSlurm : makeSlurmScript(request, snapId);
 
   if (session.mode === 'ssh') {
     try {
+      const generatedScript = customSlurm.trim() ? customSlurm : makeSlurmScript(request, snapId);
       const snap = await callAgent(session, 'create_snapshot', { snapId, entrypoint: cleanScript });
       const snapshot: CodeSnapshot = {
         id: snapId,
@@ -2296,38 +2236,6 @@ post('/api/cluster/jobs/submit', requireAuth, async (req, res) => {
   session.state.snapshots = [snapshot, ...readJsonSafe<CodeSnapshot[]>(snapshotFile, [])];
   writeJsonSafe(snapshotFile, session.state.snapshots);
 
-  // Keep scheduler errors visible instead of starting a different local job.
-  if (session.state.connection.slurmAvailable) {
-    try {
-      fs.mkdirSync(hubFile(rootDir, 'logs'), { recursive: true });
-      const runDirectory = createLocalRunDirectory(rootDir, snapDir);
-      const output = hubFile(rootDir, 'logs/slurm-%j.out');
-      const stdout = await new Promise<string>((resolve, reject) => {
-        const child = execFile('sbatch', ['--parsable', '--chdir=' + runDirectory, '--output=' + output], {
-          cwd: runDirectory,
-          timeout: 15000,
-          env: {
-            ...process.env,
-            GRIDHELM_SNAPSHOT: snapId,
-            GRIDHELM_WORKSPACE: rootDir,
-            GRIDHELM_RUN_DIRECTORY: runDirectory,
-          },
-        }, (error, output) => error ? reject(error) : resolve(output));
-        child.stdin?.on('error', () => {});
-        child.stdin?.end(generatedScript);
-      });
-      const realJobId = stdout.trim().split(';')[0];
-      if (!/^\d+$/.test(realJobId)) throw new Error('Slurm returned an unexpected job ID. Check the queue before retrying.');
-      await refreshLocalState(session).catch(() => {});
-      broadcastState(session);
-      res.json({ ok: true, job: { id: realJobId, snapshotId: snapId }, state: session.state });
-    } catch (error) {
-      res.status(502).json({ error: error instanceof Error ? error.message : 'Slurm submission failed' });
-    }
-    return;
-  }
-
-  // Otherwise run via real Python 3 subprocess runner so execution, logs, Epoch progress, and failure diagnostics work locally
   const jobId = 'local-' + crypto.randomUUID();
   const runId = 'run-' + Date.now() + '-' + crypto.randomUUID();
   const nowStr = new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
@@ -2337,11 +2245,11 @@ post('/api/cluster/jobs/submit', requireAuth, async (req, res) => {
     name: name.trim(),
     user: session.state.connection.user,
     script: cleanScript,
-    partition: cleanPartition,
-    gpus: gpuCount,
-    gpuType,
-    memoryGb: mem,
-    timeLimit: typeof timeLimit === 'string' ? timeLimit : '04:00:00',
+    partition: 'local',
+    gpus: 0,
+    gpuType: '',
+    memoryGb: 0,
+    timeLimit: '',
     state: 'RUNNING',
     node: 'localhost',
     runtime: '00:00:00',
@@ -2356,7 +2264,7 @@ post('/api/cluster/jobs/submit', requireAuth, async (req, res) => {
       `[${nowStr}] Frozen snapshot ${snapId} at ${snapDir}`,
       `[${nowStr}] Python entrypoint: ${cleanScript}`,
     ],
-    slurmScript: generatedScript,
+    slurmScript: '',
   };
 
   const newRun: ExperimentRun = {
@@ -2371,9 +2279,6 @@ post('/api/cluster/jobs/submit', requireAuth, async (req, res) => {
     isBest: false,
     params: {
       script: cleanScript,
-      partition: cleanPartition,
-      gpus: `${gpuCount}x`,
-      mem_gb: mem,
       snapshot: snapId,
     },
     metrics: {
@@ -2450,25 +2355,16 @@ post('/api/cluster/jobs/:id/cancel', requireAuth, async (req, res) => {
     res.status(409).json({ error: 'The job is no longer active.' });
     return;
   }
-  if (local) {
-    if (!requestLocalJobCancellation(local)) {
-      res.status(409).json({ error: local.cancellationRequested ? 'Cancellation is already in progress.' : 'The local process is no longer running.' });
-      return;
-    }
-  } else if (job.runnerType === 'slurm' && session.state.connection.slurmAvailable) {
-    const result = await runExec('scancel', [jobId], session.state.connection.worktreePath);
-    if (!result.ok) {
-      res.status(502).json({ error: result.stderr || 'The scheduler did not accept the cancellation.' });
-      return;
-    }
-  } else {
+  if (!local) {
     res.status(409).json({ error: 'The local process is no longer available.' });
     return;
   }
-  job.estimatedStart = 'Cancellation requested';
+  if (!requestLocalJobCancellation(local)) {
+    res.status(409).json({ error: local.cancellationRequested ? 'Cancellation is already in progress.' : 'The local process is no longer running.' });
+    return;
+  }
   job.logs.push(`[${new Date().toLocaleTimeString()}] Cancellation requested by ${session.state.connection.user}`);
-  if (local) publishLocalJob(session.state.connection.worktreePath, job);
-  else broadcastState(session);
+  publishLocalJob(session.state.connection.worktreePath, job);
   res.json({ ok: true, state: session.state });
 });
 
@@ -2785,7 +2681,7 @@ post('/api/diagnose', requireAuth, (req, res) => {
   const { jobId, question } = req.body ?? {};
   const job = typeof jobId === 'string' ? session.state.jobs.find((j) => j.id === jobId) : undefined;
   const query = typeof question === 'string' ? question : '';
-  const result = analyzeSlurmFailure(job, query, session.state.gpus);
+  const result = analyzeSlurmFailure(job, query);
   res.json(result);
 });
 

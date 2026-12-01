@@ -110,7 +110,6 @@ export interface JobPreset {
 
 export interface GpuDevice {
   node: string;
-  partition: string;
   index: number;
   model: string;
   utilizationPct: number;
@@ -119,8 +118,6 @@ export interface GpuDevice {
   tempC: number;
   powerW: number;
   maxPowerW: number;
-  allocatedJobId: string | null;
-  allocatedUser: string | null;
 }
 
 export interface MetricPoint {

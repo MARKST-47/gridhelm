@@ -44,13 +44,15 @@ def run_cmd(args, cwd=None, timeout=15, trim=True):
             args,
             cwd=str(cwd or WORKSPACE_ROOT),
             capture_output=True,
-            encoding="utf-8",
-            errors="surrogateescape",
+            encoding="utf-8" if trim else None,
+            errors="surrogateescape" if trim else None,
             timeout=timeout,
         )
     except FileNotFoundError:
         return 127, "", f"{args[0]} is unavailable"
-    return proc.returncode, proc.stdout.strip() if trim else proc.stdout, proc.stderr.strip()
+    if trim:
+        return proc.returncode, proc.stdout.strip(), proc.stderr.strip()
+    return proc.returncode, proc.stdout.decode("utf-8", errors="surrogateescape"), proc.stderr.decode("utf-8", errors="replace").strip()
 
 
 def resolve_safe_path(rel_path: str, internal=False) -> Path:
@@ -114,9 +116,9 @@ def read_file(rel_path: str):
     if not target.is_file() or stat.st_size > INLINE_FILE_MAX_BYTES:
         raise ValueError("Only regular files up to 2 MB can be opened in the editor")
     content = target.read_text(encoding="utf-8", errors="replace")
-    rc, head_content, _ = run_cmd(["git", "show", f"HEAD:{rel_path}"])
-    rc_ours, ours, _ = run_cmd(["git", "show", f":2:{rel_path}"])
-    rc_theirs, theirs, _ = run_cmd(["git", "show", f":3:{rel_path}"])
+    rc, head_content, _ = run_cmd(["git", "show", f"HEAD:{rel_path}"], trim=False)
+    rc_ours, ours, _ = run_cmd(["git", "show", f":2:{rel_path}"], trim=False)
+    rc_theirs, theirs, _ = run_cmd(["git", "show", f":3:{rel_path}"], trim=False)
     has_conflict = rc_ours == 0 and rc_theirs == 0
     return {
         "path": rel_path,
@@ -129,7 +131,7 @@ def read_file(rel_path: str):
     }
 
 
-def write_file(rel_path: str, content: str, expected_mtime_ms=None, create_only=False):
+def write_file(rel_path: str, content: str, expected_mtime_ms=None, create_only=False, sync=False):
     target = resolve_safe_path(rel_path)
     if expected_mtime_ms is not None:
         if not target.is_file():
@@ -152,7 +154,7 @@ def write_file(rel_path: str, content: str, expected_mtime_ms=None, create_only=
             else:
                 conflict["serverContent"] = data.decode("utf-8", errors="replace")
             return conflict
-    if not create_only and ("\\n" in content or "\\r" in content) and target.is_file():
+    if not sync and not create_only and ("\\n" in content or "\\r" in content) and target.is_file():
         # The editor normalizes newlines. Keep the convention used on disk.
         with target.open("rb") as existing:
             ending = re.search(br"\\r\\n|\\n|\\r", existing.read(INLINE_FILE_MAX_BYTES))
@@ -210,6 +212,49 @@ def is_protected_git_path(path):
         if name.endswith((".pem", ".key", ".p12", ".pfx")):
             return True
     return False
+
+
+def resolve_conflict(rel_path, resolution):
+    if is_protected_git_path(rel_path.replace(chr(92), "/")):
+        raise ValueError("Private workspace files cannot be staged through GridHelm.")
+    target = resolve_safe_path(rel_path)
+    deadline = time.monotonic() + 25
+
+    def run_git(args, trim=True):
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise ValueError("Merge resolution reached its deadline. Check Git status before retrying.")
+        try:
+            return run_cmd(args, timeout=min(remaining, 15), trim=trim)
+        except subprocess.TimeoutExpired:
+            raise ValueError("A Git command reached its deadline. Check Git status before retrying.") from None
+
+    rc_ours, ours, _ = run_git(["git", "show", ":2:" + rel_path], trim=False)
+    rc_theirs, theirs, _ = run_git(["git", "show", ":3:" + rel_path], trim=False)
+    if rc_ours or rc_theirs:
+        raise ValueError("This file no longer has both sides of a conflict.")
+    git = ["git", "--literal-pathspecs"]
+    if resolution == "both":
+        rc, base, _ = run_git(["git", "show", ":1:" + rel_path], trim=False)
+        with tempfile.TemporaryDirectory() as directory:
+            inputs = [Path(directory) / name for name in ("ours", "base", "theirs")]
+            for destination, content in zip(inputs, (ours, base if rc == 0 else "", theirs)):
+                destination.write_bytes(content.encode("utf-8", errors="surrogateescape"))
+            rc, merged, error = run_git(["git", "merge-file", "--union", "-p", *map(str, inputs)], trim=False)
+            if rc:
+                raise ValueError(error or "Could not combine both sides.")
+            target.write_bytes(merged.encode("utf-8", errors="surrogateescape"))
+    elif resolution in {"current", "incoming"}:
+        side = "--theirs" if resolution == "incoming" else "--ours"
+        rc, _, error = run_git(git + ["checkout", side, "--", rel_path])
+        if rc:
+            raise ValueError(error or "Could not check out the chosen side.")
+    else:
+        raise ValueError("Invalid conflict resolution.")
+    rc, _, error = run_git(git + ["add", "--", rel_path])
+    if rc:
+        raise ValueError(error or "Could not stage the resolved file.")
+    return {"ok": True}
 
 
 def commit_reviewed_paths(message, paths):
@@ -1047,10 +1092,14 @@ def handle_request(req):
         return read_file(params["path"])
     if method == "write_file":
         return write_file(params["path"], params["content"], params.get("expectedMtimeMs"), params.get("createOnly", False))
+    if method == "sync_file":
+        return write_file(params["path"], params["content"], params.get("expectedMtimeMs"), sync=True)
     if method == "git_overview":
         return git_overview()
     if method == "git_commit":
         return commit_reviewed_paths(params["message"], params.get("paths"))
+    if method == "resolve_conflict":
+        return resolve_conflict(params["path"], params["resolution"])
     if method == "git_checkout":
         args = ["git", "checkout"]
         if params.get("create"):
