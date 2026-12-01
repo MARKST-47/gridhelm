@@ -3,9 +3,8 @@
 
 @layer base {
   :root {
-    --font-display: 'Plus Jakarta Sans', system-ui, -apple-system, sans-serif;
-    --font-sans: 'DM Sans', system-ui, -apple-system, sans-serif;
-    --font-mono: 'JetBrains Mono', ui-monospace, SFMono-Regular, monospace;
+    --font-sans: system-ui, -apple-system, sans-serif;
+    --font-mono: ui-monospace, SFMono-Regular, Consolas, monospace;
     --ease-mac: cubic-bezier(0.16, 1, 0.3, 1);
   }
 
@@ -28,8 +27,8 @@
     -moz-appearance: textfield;
   }
 
-  h1, h2, h3, h4, .font-display {
-    font-family: var(--font-display);
+  .font-display {
+    font-family: var(--font-sans);
   }
 
   code, pre, .font-mono {
