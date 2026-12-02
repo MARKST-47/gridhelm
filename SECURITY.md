@@ -10,7 +10,7 @@ your SSH account's permissions.
 Use a trusted project group and configure inherited group access for shared
 `.hub/` directories. New snapshots, working copies, private job records, and
 run notes are owner-only on the cluster. Review permissions on copies made
-with older versions. Use the current agent from the [setup guide](README.md#connect-to-a-cluster).
+with older versions. Use the current agent from the [setup guide](README.md#ssh-setup).
 
 ## Current limits
 
