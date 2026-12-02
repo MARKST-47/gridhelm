@@ -19,15 +19,17 @@ test('the cluster log cursor counts identical samples and waits for complete lin
     '    second = read_job_log("job.out", first["cursor"])',
     '    assert second["appendedLines"] == ["loss=1", "loss=1"]',
     '    with file.open("ab") as output:',
-    '        output.write(b"step finished\\n" * 10000)',
+    '        output.write(b"step finished\\n" * 10000 + b"val_loss=0.25")',
     '    current = second["cursor"]',
     '    count = 0',
     '    while current["offset"] < file.stat().st_size:',
-    '        chunk = read_job_log("job.out", current)',
+    '        chunk = read_job_log("job.out", current, final=True)',
+    '        assert chunk["hasMore"] == (chunk["cursor"]["offset"] < file.stat().st_size)',
     '        assert chunk["cursor"]["offset"] > current["offset"]',
     '        current = chunk["cursor"]',
     '        count += len(chunk["appendedLines"])',
-    '    assert count == 10000 and len(chunk["lines"]) == 200',
+    '    assert count == 10001 and len(chunk["lines"]) == 200',
+    '    assert chunk["appendedLines"][-1] == "val_loss=0.25" and not chunk["hasMore"]',
   ].join('\n');
   const python = process.platform === 'win32' ? 'python' : 'python3';
   const result = spawnSync(python, ['-'], { input: script, encoding: 'utf8' });

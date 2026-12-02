@@ -1,6 +1,11 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { matchesSlurmAction, reconcileSlurmState, sameSlurmRecord, schedulerState, observeSlurmQueue } from '../slurmStatus.ts';
+import { matchesSlurmAction, reconcileSlurmState, sameSlurmRecord, schedulerState, observeSlurmQueue, slurmResourceLabels } from '../slurmStatus.ts';
+
+test('Slurm resource labels prefer typed GPUs and keep Slurm memory units', () => {
+  assert.deepEqual(slurmResourceLabels('cpu=8,mem=64G,gres/gpu=4,gres/gpu:a100=4', 2), ['2 nodes', '4× a100', '64G RAM']);
+  assert.deepEqual(slurmResourceLabels('', 0), []);
+});
 
 test('jobs absent from both scheduler views retain confirmed terminal status only', () => {
   assert.equal(reconcileSlurmState(undefined, undefined, 'COMPLETED'), 'COMPLETED');

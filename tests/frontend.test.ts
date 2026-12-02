@@ -2,17 +2,26 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { createElement } from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
-import { readActionResponse } from '../src/App';
+import { draftWorkspaceKey, readActionResponse } from '../src/App';
 import { CodePanel, getLocalFileHandle, readSyncText } from '../src/components/CodePanel';
 import { AgentModal } from '../src/components/AgentModal';
+import { JobsPanel } from '../src/components/JobsPanel';
 import type { ClusterState } from '../src/types/cluster';
 
 test('Windows agent upload uses the connection port and jump host', () => {
   const markup = renderToStaticMarkup(createElement(AgentModal, {
-    open: true, host: 'win.example', user: 'user', windowsWorkspace: true,
+    host: 'win.example', user: 'user', windowsWorkspace: true,
     sshPort: 2222, jumpHost: 'gateway.example', onClose() {},
   }));
   assert.match(markup, /scp -P 2222 -J gateway\.example cluster_agent\.py user@win\.example:cluster_agent\.py/);
+});
+
+test('Linux agent setup shows upload commands for the configured SSH connection', () => {
+  const markup = renderToStaticMarkup(createElement(AgentModal, {
+    host: 'linux.example', user: 'user', sshPort: 2222, jumpHost: 'gateway.example', onClose() {},
+  }));
+  assert.match(markup, /ssh -p 2222 -J gateway\.example user@linux\.example/);
+  assert.match(markup, /scp -P 2222 -J gateway\.example cluster_agent\.py user@linux\.example:bin\/cluster_agent\.py/);
 });
 
 function folder(
@@ -90,6 +99,35 @@ function codeState(): ClusterState {
     activities: [],
   };
 }
+
+test('draft recovery keys include the SSH server, account, port, and workspace', () => {
+  const connection = { ...codeState().connection, mode: 'ssh' as const };
+  assert.equal(draftWorkspaceKey(connection), draftWorkspaceKey({ ...connection, sshPort: 22, sshConnected: true }));
+  for (const change of [{ host: 'different' }, { user: 'different' }, { sshPort: 2222 }, { worktreePath: '/other' }]) {
+    assert.notEqual(draftWorkspaceKey(connection), draftWorkspaceKey({ ...connection, ...change }));
+  }
+});
+
+test('the Jobs panel directs array logs to SSH instead of showing an unrelated log', () => {
+  const state = codeState();
+  state.connection.mode = 'ssh';
+  state.jobs = [{
+    id: '123', name: 'array training', user: 'tester', runnerType: 'slurm', arrayJob: true,
+    script: 'train.py', partition: 'gpu', gpus: 1, gpuType: 'GPU', memoryGb: 16,
+    state: 'RUNNING', timeLimit: '01:00:00', node: 'gpu01', runtime: '00:00:00',
+    runtimeSeconds: 0, estimatedStart: '', submittedAt: '', snapshotId: 'snap-123', mlflowRunId: '',
+    progress: null, logs: ['single allocation output'], slurmScript: '',
+  }];
+  const noop = () => {};
+  const asyncNoop = async () => {};
+  const markup = renderToStaticMarkup(createElement(JobsPanel, {
+    state, authToken: '', selectedJobId: '123', onSelectJob: noop, onCancelJob: asyncNoop,
+    onResubmitJob: asyncNoop, onCloneJob: noop, onJumpToSnapshot: noop, onCopyShareLink: noop,
+    notificationsEnabled: false, onToggleNotifications: noop,
+  }));
+  assert.match(markup, /View individual Slurm task logs over SSH/);
+  assert.doesNotMatch(markup, /single allocation output/);
+});
 
 function renderCode(state: ClusterState) {
   const noop = () => {};

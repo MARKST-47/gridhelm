@@ -35,9 +35,10 @@ test('Windows SSH passes a drive path with spaces and shell characters as data',
   assert.equal(JSON.parse(agent.stdout).result.entries[0].path, 'hello.txt');
 });
 
-test('Unix SSH keeps the existing launch path and rejects unsafe shell input', () => {
-  assert.equal(parseSshWorkspace('~/research')?.command, 'GRIDHELM_WORKSPACE=~/research python3 ~/bin/cluster_agent.py');
-  assert.equal(parseSshWorkspace('/repo;whoami'), null);
+test('Unix SSH quotes workspace paths while expanding the home directory', () => {
+  assert.equal(parseSshWorkspace('~/research data')?.command, 'GRIDHELM_WORKSPACE="$HOME"\'/research data\' python3 ~/bin/cluster_agent.py');
+  assert.equal(parseSshWorkspace("/repo's data")?.command, "GRIDHELM_WORKSPACE='/repo'\\''s data' python3 ~/bin/cluster_agent.py");
+  assert.equal(parseSshWorkspace('/repo\nsubdir'), null);
   assert.equal(parseSshWorkspace('C:relative'), null);
   assert.equal(parseSshWorkspace('C:/project:stream'), null);
 });
@@ -47,15 +48,18 @@ test('editing existing agent files preserves their line endings', (t) => {
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
   fs.writeFileSync(path.join(root, 'windows.txt'), 'one\r\ntwo\r\n');
   fs.writeFileSync(path.join(root, 'unix.txt'), 'one\ntwo\n');
+  fs.utimesSync(path.join(root, 'unix.txt'), new Date(), new Date('2020-01-01T00:00:00Z'));
+  const script = path.join(root, 'cluster_agent.py');
+  fs.writeFileSync(script, CLUSTER_AGENT_PY);
   const input = ['windows.txt', 'unix.txt'].map((file, id) => JSON.stringify({
     id, method: 'write_file', params: { path: file, content: 'one\nchanged\n' },
   })).join('\n') + '\n';
-  const agent = spawnSync(process.platform === 'win32' ? 'python' : 'python3', ['-c', CLUSTER_AGENT_PY], {
+  const agent = spawnSync(process.platform === 'win32' ? 'python' : 'python3', [script], {
     env: { ...process.env, GRIDHELM_WORKSPACE: root }, input, encoding: 'utf8',
   });
   assert.ifError(agent.error);
   assert.equal(agent.status, 0, agent.stderr);
-  assert.ok(agent.stdout.trim().split('\n').every((line) => JSON.parse(line).result?.ok));
+  assert.ok(agent.stdout.trim().split('\n').every((line) => JSON.parse(line).result?.ok), agent.stdout);
   assert.equal(fs.readFileSync(path.join(root, 'windows.txt'), 'utf8'), 'one\r\nchanged\r\n');
   assert.equal(fs.readFileSync(path.join(root, 'unix.txt'), 'utf8'), 'one\nchanged\n');
 });
@@ -65,13 +69,15 @@ test('agent sync copies source line endings and still checks the destination rev
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
   const file = path.join(root, 'text.txt');
   fs.writeFileSync(file, 'original\r\n');
+  const script = path.join(root, 'cluster_agent.py');
+  fs.writeFileSync(script, CLUSTER_AGENT_PY);
   const input = [
     { id: 1, method: 'sync_branch_file', params: { path: 'text.txt', content: 'first\nsecond\r\n', expectedBranch: 'main' } },
     { id: 2, method: 'sync_branch_file', params: { path: 'text.txt', content: 'stale\n', expectedMtimeMs: 1, expectedBranch: 'main' } },
     { id: 3, method: 'sync_branch_file', params: { path: 'text.txt', content: 'wrong branch\n', expectedBranch: 'other' } },
     { id: 4, method: 'write_branch_file', params: { path: 'text.txt', content: 'force on wrong branch\n', expectedBranch: 'other' } },
   ].map((request) => JSON.stringify(request)).join('\n') + '\n';
-  const agent = spawnSync(process.platform === 'win32' ? 'python' : 'python3', ['-c', CLUSTER_AGENT_PY], {
+  const agent = spawnSync(process.platform === 'win32' ? 'python' : 'python3', [script], {
     env: { ...process.env, GRIDHELM_WORKSPACE: root }, input, encoding: 'utf8',
   });
   assert.equal(agent.status, 0, agent.stderr);
@@ -99,10 +105,30 @@ test('agent conflict resolution stops before the next Git command if its budget 
     '    assert git.call_count == 1',
     '    assert git.call_args.kwargs["timeout"] == 15',
   ].join('\n');
-  const agent = spawnSync(process.platform === 'win32' ? 'python' : 'python3', ['-c', code], {
-    env: { ...process.env, GRIDHELM_WORKSPACE: root }, encoding: 'utf8',
+  const agent = spawnSync(process.platform === 'win32' ? 'python' : 'python3', ['-'], {
+    env: { ...process.env, GRIDHELM_WORKSPACE: root }, input: code, encoding: 'utf8',
   });
   assert.equal(agent.status, 0, agent.stderr);
+});
+
+test('agent sync leaves the destination intact if a branch changes while preparing the write', (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'gridhelm-sync-race-'));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const file = path.join(root, 'text.txt');
+  fs.writeFileSync(file, 'original');
+  const code = [
+    CLUSTER_AGENT_PY.replace(/if __name__ == "__main__":\s*main\(\)/, ''),
+    'from unittest.mock import patch',
+    'with patch("__main__.current_branch", side_effect=["main", "other"]):',
+    '    result = handle_request({"method": "sync_branch_file", "params": {"path": "text.txt", "expectedBranch": "main", "content": "changed"}})',
+    '    assert result.get("syncPaused"), result',
+  ].join('\n');
+  const agent = spawnSync(process.platform === 'win32' ? 'python' : 'python3', ['-'], {
+    env: { ...process.env, GRIDHELM_WORKSPACE: root }, input: code, encoding: 'utf8',
+  });
+  assert.equal(agent.status, 0, agent.stderr);
+  assert.equal(fs.readFileSync(file, 'utf8'), 'original');
+  assert.deepEqual(fs.readdirSync(root), ['text.txt']);
 });
 
 test('the agent hides private metadata and refuses linked directories', (t) => {
@@ -113,12 +139,14 @@ test('the agent hides private metadata and refuses linked directories', (t) => {
   fs.mkdirSync(path.join(workspace, '.hub'), { recursive: true });
   fs.mkdirSync(other);
   fs.symlinkSync(other, path.join(workspace, 'linked'), 'junction');
+  const script = path.join(root, 'cluster_agent.py');
+  fs.writeFileSync(script, CLUSTER_AGENT_PY);
   const input = [
     { id: 1, method: 'ls' },
     { id: 2, method: 'ls', params: { path: 'linked' } },
     { id: 3, method: 'ls', params: { path: '.hub' } },
   ].map((request) => JSON.stringify(request)).join('\n') + '\n';
-  const agent = spawnSync(process.platform === 'win32' ? 'python' : 'python3', ['-c', CLUSTER_AGENT_PY], {
+  const agent = spawnSync(process.platform === 'win32' ? 'python' : 'python3', [script], {
     env: { ...process.env, GRIDHELM_WORKSPACE: workspace }, input, encoding: 'utf8',
   });
   assert.ifError(agent.error);

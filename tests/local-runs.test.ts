@@ -18,9 +18,11 @@ let launchKey = '';
 async function startServer(t: TestContext, options: { restrictPath?: boolean; controlledClock?: boolean; pathPrefix?: string } = {}) {
   const parent = await fs.mkdtemp(path.join(os.tmpdir(), 'gridhelm-local-run-test-'));
   const workspace = path.join(parent, 'workspace');
+  const agentPath = path.join(parent, 'cluster_agent.py');
   const emptyPath = path.join(parent, 'empty-path');
   await fs.mkdir(workspace);
   await fs.mkdir(emptyPath);
+  await fs.writeFile(agentPath, CLUSTER_AGENT_PY);
   const env: NodeJS.ProcessEnv = { ...process.env, NODE_ENV: 'production' };
   if (options.restrictPath) {
     for (const key of Object.keys(env)) {
@@ -66,7 +68,7 @@ async function startServer(t: TestContext, options: { restrictPath?: boolean; co
     });
     child.once('close', () => reject(new Error(output || 'GridHelm exited before starting')));
   });
-  return { workspace, advanceClock: (milliseconds: number) => child.send(milliseconds) };
+  return { workspace, agentPath, advanceClock: (milliseconds: number) => child.send(milliseconds) };
 }
 
 async function request<T>(route: string, token?: string, body?: unknown): Promise<T> {
@@ -189,7 +191,7 @@ test('MLflow readiness requires a successful health response from the service', 
 });
 
 test('local and SSH agent resolutions preserve indentation and stage only the resolved file', { timeout: 15000 }, async (t) => {
-  const { workspace } = await startServer(t);
+  const { workspace, agentPath } = await startServer(t);
   const git = (...args: string[]) => execFileSync('git', [
     '-c', 'user.name=Test', '-c', 'user.email=test@example.invalid', '-c', 'core.autocrlf=false', ...args,
   ], {
@@ -197,6 +199,7 @@ test('local and SSH agent resolutions preserve indentation and stage only the re
   });
   const file = path.join(workspace, 'code.py');
   git('init', '-b', 'main');
+  git('config', 'core.autocrlf', 'false');
   await fs.writeFile(file, '    base\n    end\n\n');
   git('add', 'code.py');
   git('commit', '-m', 'base');
@@ -236,7 +239,7 @@ test('local and SSH agent resolutions preserve indentation and stage only the re
   assert.throws(() => git('merge', 'incoming'));
   await fs.writeFile(path.join(workspace, 'already-staged.txt'), 'leave this alone\n');
   git('add', 'already-staged.txt');
-  const response = execFileSync(process.platform === 'win32' ? 'python' : 'python3', ['-c', CLUSTER_AGENT_PY], {
+  const response = execFileSync(process.platform === 'win32' ? 'python' : 'python3', [agentPath], {
     env: { ...process.env, GRIDHELM_WORKSPACE: workspace },
     encoding: 'utf8',
     input: JSON.stringify({ id: 1, method: 'resolve_conflict', params: { path: 'code.py', resolution: 'both' } }) + '\n',
@@ -266,12 +269,13 @@ test('Local Folder runs a tracked Python job even if Slurm commands are installe
 });
 
 test('Local Folder commits a message, rebases a pull, pushes, and reports pull conflicts', { timeout: 15000 }, async (t) => {
-  const { workspace } = await startServer(t);
+  const { workspace, agentPath } = await startServer(t);
   const base = path.dirname(workspace);
   const remote = path.join(base, 'remote.git');
   const peer = path.join(base, 'peer');
   const git = (cwd: string, ...args: string[]) => execFileSync('git', args, { cwd, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] });
   const identity = (cwd: string) => {
+    git(cwd, 'config', 'core.autocrlf', 'false');
     git(cwd, 'config', 'user.name', 'GridHelm Test');
     git(cwd, 'config', 'user.email', 'gridhelm@example.test');
   };
@@ -283,7 +287,7 @@ test('Local Folder commits a message, rebases a pull, pushes, and reports pull c
   git(workspace, 'commit', '-m', 'Initial fixture');
   git(workspace, 'remote', 'add', 'origin', remote);
   git(workspace, 'push', '-u', 'origin', 'main');
-  git(base, 'clone', remote, peer);
+  git(base, 'clone', '-c', 'core.autocrlf=false', remote, peer);
   identity(peer);
 
   const token = await login(workspace);
@@ -391,7 +395,7 @@ test('Local Folder commits a message, rebases a pull, pushes, and reports pull c
   assert.match(JSON.parse(failureText).error, /push.*terminal/i);
   git(workspace, 'config', '--unset-all', 'remote.origin.pushurl');
 
-  const agent = (method: string, params = {}) => JSON.parse(execFileSync(process.platform === 'win32' ? 'python' : 'python3', ['-c', CLUSTER_AGENT_PY], {
+  const agent = (method: string, params = {}) => JSON.parse(execFileSync(process.platform === 'win32' ? 'python' : 'python3', [agentPath], {
     env: { ...process.env, GRIDHELM_WORKSPACE: workspace },
     encoding: 'utf8',
     input: JSON.stringify({ id: 1, method, params }) + '\n',
@@ -446,13 +450,18 @@ test('Local Folder commits a message, rebases a pull, pushes, and reports pull c
 });
 
 test('the editor and agent use the actual branch before the first commit', { timeout: 15000 }, async (t) => {
-  const { workspace } = await startServer(t);
+  const { workspace, agentPath } = await startServer(t);
   execFileSync('git', ['init', '-b', 'dev'], { cwd: workspace });
   await fs.writeFile(path.join(workspace, 'draft.txt'), 'original\n');
-  const agent = (method: string, params = {}) => JSON.parse(execFileSync(process.platform === 'win32' ? 'python' : 'python3', ['-c', CLUSTER_AGENT_PY], {
-    env: { ...process.env, GRIDHELM_WORKSPACE: workspace }, encoding: 'utf8',
-    input: JSON.stringify({ id: 1, method, params }) + '\n',
-  })).result;
+  const agent = (method: string, params = {}) => {
+    const response = execFileSync(process.platform === 'win32' ? 'python' : 'python3', [agentPath], {
+      env: { ...process.env, GRIDHELM_WORKSPACE: workspace }, encoding: 'utf8',
+      input: JSON.stringify({ id: 1, method, params }) + '\n',
+    });
+    const message = JSON.parse(response);
+    assert.ok(message.result, response);
+    return message.result;
+  };
   const token = await login(workspace);
   const { state } = await request<{ state: ClusterState }>('/api/cluster/files/open', token, { path: 'draft.txt' });
   assert.equal(state.currentBranch, 'dev');
@@ -469,7 +478,7 @@ test('the editor and agent use the actual branch before the first commit', { tim
     path: 'draft.txt', content: 'edited over SSH\n', expectedBranch: overview.currentBranch,
     expectedMtimeMs: remoteFile.mtimeMs,
   });
-  assert.equal(remoteSave.ok, true);
+  assert.equal(remoteSave.ok, true, JSON.stringify(remoteSave));
   assert.equal(await fs.readFile(path.join(workspace, 'draft.txt'), 'utf8'), 'edited over SSH\n');
 });
 
@@ -500,6 +509,9 @@ test('local refresh, concurrent logins and retry preserve run identity and the o
     'p.write_text("changed")',
     'time.sleep(1)',
     'print("train_loss=1.0", flush=True)',
+    'print("\\rprogress 1/2\\rprogress 2/2", flush=True)',
+    'print("\\x1b[31mcolored\\x1b[0m", flush=True)',
+    'print("WANDB_API_KEY=fake-test-value", flush=True)',
   ].join('\n'));
   const firstToken = await login(workspace);
   const first = await submit(firstToken);
@@ -512,7 +524,12 @@ test('local refresh, concurrent logins and retry preserve run identity and the o
     request('/api/cluster/runs/' + first.mlflowRunId + '/note', firstToken, { text: 'first session' }),
     request('/api/cluster/runs/' + first.mlflowRunId + '/note', secondToken, { text: 'second session' }),
   ]);
-  assert.equal((await waitForJob(firstToken, first.id)).state, 'COMPLETED');
+  const completed = await waitForJob(firstToken, first.id);
+  assert.equal(completed.state, 'COMPLETED');
+  assert.ok(completed.logs.includes('progress 2/2'));
+  assert.ok(completed.logs.includes('\x1b[31mcolored\x1b[0m'));
+  assert.ok(completed.logs.includes('WANDB_API_KEY=[redacted]'));
+  assert.ok(!completed.logs.join('\n').includes('fake-test-value'));
   assert.equal((await waitForJob(secondToken, second.id)).state, 'COMPLETED');
   const retry = (await request<{ job: SlurmJob }>('/api/cluster/jobs/' + first.id + '/resubmit', firstToken, {})).job;
   assert.equal((await waitForJob(firstToken, retry.id)).state, 'COMPLETED');

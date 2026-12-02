@@ -98,9 +98,10 @@ test('the Python agent isolates each Slurm attempt and retains terminal accounti
     '    old_key = json.loads(archived[0].read_text())["recordKey"]',
     '    status = json.loads((WORKSPACE_ROOT / ".hub/job-status" / f"{old_key}.json").read_text())',
     '    assert status["state"] == "COMPLETED"',
-    '    mismatched = (0, f"123|external|user|RUNNING|0:01|1:00|1|node|debug|now|{run_dir}", "")',
+    '    mismatched = (0, SLURM_SEPARATOR.join(["123", getpass.getuser(), "RUNNING", "0:01", "1:00", "1", "node", "debug", "now", str(run_dir), "external|research"]), "")',
     '    with patch("__main__.run_cmd", return_value=mismatched), patch("__main__.read_hub_state", return_value={"team": []}):',
     '        live = query_squeue()["jobs"][0]',
+    '        assert live["name"] == "external|research" and live["state"] == "RUNNING"',
     '        assert live["recordKey"] != accepted["recordKey"]',
     '        assert all(item["id"] != "123" for item in job_history(["123"], {"123": live["recordKey"]})["records"])',
     '    assert new_dir != run_dir',
@@ -130,6 +131,38 @@ test('the Python agent isolates each Slurm attempt and retains terminal accounti
   ].join('\n');
   const python = process.platform === 'win32' ? 'python' : 'python3';
   const result = spawnSync(python, ['-'], { input: testCode, encoding: 'utf8' });
+  assert.ifError(result.error);
+  assert.equal(result.status, 0, result.stderr);
+});
+
+test('Slurm JSON preserves job identity and malformed legacy output leaves the queue unavailable', () => {
+  const testCode = [
+    CLUSTER_AGENT_PY.replace(/if __name__ == "__main__":\s*main\(\)/, ''),
+    'from unittest.mock import patch',
+    'user = getpass.getuser()',
+    'workdir = str(WORKSPACE_ROOT / ".hub/runs/snap-1234567890abcdef-attempt")',
+    'live = {"job_id": 123, "name": "train|research", "user_name": user, "job_state": ["RUNNING"], "current_working_directory": workdir}',
+    'record = {"job_id": 123, "state": {"current": ["COMPLETED"]}, "working_directory": workdir, "time": {"elapsed": 62}}',
+    'with patch("__main__.read_hub_state", return_value={"team": []}), patch("__main__.run_cmd") as cli:',
+    '    cli.return_value = (0, json.dumps({"jobs": [live], "errors": []}), "")',
+    '    job = query_squeue()["jobs"][0]',
+    '    assert job["name"] == "train|research" and job["state"] == "RUNNING"',
+    '    assert job["recordKey"] == workdir_record_key(workdir)',
+    '    assert cli.call_args.args[0][-1] == "--json"',
+    '    live.update(array_job_id=123, array_task_id={"set": True, "number": 0}, tres_alloc_str="gres/gpu:a100=4,mem=64G")',
+    '    cli.return_value = (0, json.dumps({"jobs": [live]}), "")',
+    '    task = query_squeue()["jobs"][0]',
+    '    assert task["id"] == "123_0" and "a100=4" in task["tres"]',
+    '    cli.return_value = (0, json.dumps({"jobs": [record], "errors": []}), "")',
+    '    assert scheduler_accounting(["123"])[("123", job["recordKey"])] == ("COMPLETED", "00:01:02")',
+    '    legacy_array = SLURM_SEPARATOR.join(["123_[1,3,...]", user, "PENDING", "0:00", "1:00", "1", "Priority", "debug", "now", workdir, "array|train"])',
+    '    cli.side_effect = [(1, "", "unknown option --json"), (0, legacy_array, ""), (0, "server banner or malformed row", "")]',
+    '    assert query_squeue()["jobs"][0]["id"] == "123_[1,3,...]"',
+    '    assert query_squeue()["available"] is False',
+    '    assert "--json" not in cli.call_args.args[0]',
+    'assert "other clusters" in submit_sbatch("#!/bin/sh\\n#SBATCH --clusters=elsewhere\\n", "unused")["error"]',
+  ].join('\n');
+  const result = spawnSync(process.platform === 'win32' ? 'python' : 'python3', ['-'], { input: testCode, encoding: 'utf8' });
   assert.ifError(result.error);
   assert.equal(result.status, 0, result.stderr);
 });
