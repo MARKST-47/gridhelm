@@ -34,13 +34,13 @@ interface CodePanelProps {
     path: string,
     content: string,
     expectedMtimeMs?: number,
-    options?: { force?: boolean; sync?: boolean }
-  ) => Promise<{ conflict?: boolean; serverContent?: string; savedMtimeMs?: number }>;
+    options?: { force?: boolean; sync?: boolean; expectedBranch?: string }
+  ) => Promise<{ conflict?: boolean; serverContent?: string; savedMtimeMs?: number; syncPaused?: boolean }>;
   onAddFileNote: (path: string, text: string) => Promise<void>;
   onResolveConflict: (path: string, resolution: 'current' | 'incoming' | 'both') => Promise<void>;
   onSwitchBranch: (branch: string, create?: boolean) => Promise<void>;
   onSwitchMode: (mode: EditMode) => Promise<void>;
-  onCommit: (message: string, paths: string[]) => Promise<boolean>;
+  onCommit: (message: string, paths: string[], expectedBranch: string) => Promise<boolean>;
   onPullIncoming: () => Promise<void>;
   onPush: () => Promise<void>;
   onCopyShareLink: (url: string) => void;
@@ -97,6 +97,10 @@ export function CodePanel({
   onCopyShareLink,
 }: CodePanelProps) {
   const activeFile = state.activeFile;
+  const unsupportedConflict = Boolean(activeFile && state.conflictPaths.includes(activeFile.path) && !activeFile.hasConflict);
+  const rebase = activeFile?.rebaseConflict;
+  const currentLabel = rebase ? 'Upstream / Rebase Base' : rebase === false ? 'Current Branch' : 'Left Version';
+  const incomingLabel = rebase ? 'My Commit' : rebase === false ? 'Incoming Change' : 'Right Version';
   const draftKey = JSON.stringify([state.currentBranch, activeFile?.path]);
   const edit = drafts.get(draftKey);
   const draft = edit?.content ?? activeFile?.content ?? '';
@@ -122,7 +126,8 @@ export function CodePanel({
     activeFile?.hasConflict ? 'merge' : 'editor'
   );
   const [commitMsg, setCommitMsg] = useState('');
-  const [commitPaths, setCommitPaths] = useState<string[]>([]);
+  const commitScope = JSON.stringify([state.connection.host, state.connection.worktreePath, state.currentBranch]);
+  const [commitSelection, setCommitSelection] = useState<{ scope: string; paths: string[] } | null>(null);
   const [committing, setCommitting] = useState(false);
   const [fileNoteDraft, setFileNoteDraft] = useState('');
   const [saving, setSaving] = useState(false);
@@ -132,6 +137,7 @@ export function CodePanel({
   const [creatingBranch, setCreatingBranch] = useState(false);
   const [newBranchName, setNewBranchName] = useState('');
   const [localFolder, setLocalFolder] = useState<{
+    branch: string;
     handle: FileSystemDirectoryHandle;
     mtimes: Map<string, { local: number; remote: number }>;
   } | null>(null);
@@ -139,22 +145,23 @@ export function CodePanel({
   const [localSyncStatus, setLocalSyncStatus] = useState<string | null>(null);
 
   const syncBusyRef = useRef(false);
-  const currentSyncRef = useRef({ entries: state.entries, onSaveFile });
+  const currentSyncRef = useRef({ entries: state.entries, conflictPaths: state.conflictPaths, onSaveFile });
 
   useEffect(() => {
-    setCommitPaths([]);
-  }, [state.currentBranch, state.connection.host, state.connection.worktreePath]);
+    setCommitSelection(null);
+  }, [commitScope]);
 
   useEffect(() => {
-    setCommitPaths((paths) => {
-      const remaining = paths.filter((path) => state.dirtyPaths.includes(path));
-      return remaining.length === paths.length ? paths : remaining;
+    setCommitSelection((selection) => {
+      if (!selection) return selection;
+      const remaining = selection.paths.filter((path) => state.dirtyPaths.includes(path));
+      return remaining.length === selection.paths.length ? selection : { ...selection, paths: remaining };
     });
   }, [state.dirtyPaths]);
 
   useEffect(() => {
-    currentSyncRef.current = { entries: state.entries, onSaveFile };
-  }, [state.entries, onSaveFile]);
+    currentSyncRef.current = { entries: state.entries, conflictPaths: state.conflictPaths, onSaveFile };
+  }, [state.entries, state.conflictPaths, onSaveFile]);
 
   useEffect(() => {
     if (activeFile?.hasConflict) {
@@ -166,17 +173,22 @@ export function CodePanel({
 
   useEffect(() => {
     if (state.editMode !== 'local-sync' || !localFolder) return;
-    const { handle: root, mtimes } = localFolder;
+    if (localFolder.branch !== state.currentBranch) {
+      setLocalFolder(null);
+      setLocalSyncStatus('Branch changed. Choose the local folder again to resume syncing.');
+      return;
+    }
+    const { handle: root, mtimes, branch } = localFolder;
     let stopped = false;
 
     const timer = window.setInterval(async () => {
       if (syncBusyRef.current) return;
       syncBusyRef.current = true;
-      const { entries, onSaveFile: save } = currentSyncRef.current;
+      const { entries, conflictPaths, onSaveFile: save } = currentSyncRef.current;
       try {
         for (const entry of entries) {
           if (stopped) break;
-          if (entry.isDir) continue;
+          if (entry.isDir || conflictPaths.includes(entry.path)) continue;
           const fh = await getLocalFileHandle(root, entry.path);
           if (stopped) break;
           if (!fh) continue;
@@ -193,7 +205,14 @@ export function CodePanel({
               setLocalSyncStatus('Skipped: only UTF-8 text up to 2 MB can be synced (' + entry.path + ').');
               continue;
             }
-            const result = await save(entry.path, text, prevMtime.remote, { sync: true });
+            const result = await save(entry.path, text, prevMtime.remote, { sync: true, expectedBranch: branch });
+            if (result.syncPaused) {
+              if (!stopped) {
+                setLocalFolder(null);
+                setLocalSyncStatus('Branch changed. Choose the local folder again to resume syncing.');
+              }
+              break;
+            }
             if (result.conflict || result.savedMtimeMs !== undefined) {
               mtimes.set(entry.path, { local: diskFile.lastModified, remote: result.savedMtimeMs ?? prevMtime.remote });
               if (!stopped) setLocalSyncStatus((result.conflict ? 'Remote file changed: ' : 'Synced ') + entry.path);
@@ -211,7 +230,7 @@ export function CodePanel({
       stopped = true;
       window.clearInterval(timer);
     };
-  }, [state.editMode, localFolder]);
+  }, [state.editMode, state.currentBranch, localFolder]);
 
   const handlePickLocalFolder = async () => {
     const picker = (window as unknown as { showDirectoryPicker?: () => Promise<FileSystemDirectoryHandle> }).showDirectoryPicker;
@@ -221,7 +240,7 @@ export function CodePanel({
     }
     try {
       const handle = await picker();
-      setLocalFolder({ handle, mtimes: new Map() });
+      setLocalFolder({ branch: state.currentBranch, handle, mtimes: new Map() });
       setLocalSyncStatus(`Watching local folder "${handle.name}" every 800ms`);
     } catch {
       setLocalSyncStatus('Folder selection cancelled.');
@@ -232,7 +251,8 @@ export function CodePanel({
   const hasUncommittedChanges = activeFile ? activeFile.content !== activeFile.headContent : false;
   const dirtyFilesCount = state.dirtyPaths.length;
   const changedPaths = Array.from(new Set(state.dirtyPaths));
-  const selectedCommitPaths = commitPaths.filter((path) => changedPaths.includes(path));
+  const selectedCommitPaths = commitSelection?.scope === commitScope
+    ? commitSelection.paths.filter((path) => changedPaths.includes(path)) : [];
 
   const selfId = state.connection.user.replace(/[^a-zA-Z0-9_-]/g, '').toLowerCase();
   const concurrentViewer = activeFile
@@ -274,10 +294,10 @@ export function CodePanel({
   }, [activeFile, draft]);
 
   const handleSave = async (force = false) => {
-    if (!activeFile || !edit || saving) return;
+    if (!activeFile || !edit || saving || unsupportedConflict) return;
     setSaving(true);
     try {
-      const res = await onSaveFile(activeFile.path, draft, edit.mtimeMs, { force });
+      const res = await onSaveFile(activeFile.path, draft, edit.mtimeMs, { force, expectedBranch: state.currentBranch });
       if (res.conflict && res.serverContent !== undefined) {
         setConflict({ key: draftKey, content: res.serverContent });
       } else if (res.savedMtimeMs !== undefined) {
@@ -294,9 +314,9 @@ export function CodePanel({
     if (!commitMsg.trim() || !selectedCommitPaths.length || committing) return;
     setCommitting(true);
     try {
-      if (await onCommit(commitMsg.trim(), selectedCommitPaths)) {
+      if (await onCommit(commitMsg.trim(), selectedCommitPaths, state.currentBranch)) {
         setCommitMsg('');
-        setCommitPaths([]);
+        setCommitSelection(null);
       }
     } finally {
       setCommitting(false);
@@ -493,7 +513,8 @@ export function CodePanel({
                     checked={selectedCommitPaths.includes(path)}
                     onChange={(event) => {
                       const checked = event.target.checked;
-                      setCommitPaths((paths) => checked ? [...paths, path] : paths.filter((selected) => selected !== path));
+                      setCommitSelection({ scope: commitScope, paths: checked
+                        ? [...selectedCommitPaths, path] : selectedCommitPaths.filter((selected) => selected !== path) });
                     }}
                   />
                   <span className="font-mono break-all">{path}</span>
@@ -725,11 +746,11 @@ export function CodePanel({
                     <button
                       type="button"
                       onClick={() => handleSave(false)}
-                      disabled={!isDirtyEditor || saving}
+                      disabled={!isDirtyEditor || saving || unsupportedConflict}
                       className="glass-btn-primary px-3 py-1.5 text-xs cursor-pointer disabled:opacity-45"
                     >
                       <Save className="w-3.5 h-3.5" />
-                      <span>{saving ? 'Saving...' : isDirtyEditor ? 'Save' : 'Saved'}</span>
+                      <span>{unsupportedConflict ? 'Resolve in Git' : saving ? 'Saving...' : isDirtyEditor ? 'Save' : 'Saved'}</span>
                     </button>
                   ) : (
                     <button
@@ -743,6 +764,12 @@ export function CodePanel({
                   )}
                 </div>
               </div>
+
+              {unsupportedConflict && (
+                <p role="alert" className="px-4 py-2 bg-amber-500/10 border-b border-amber-500/20 text-xs text-amber-800 dark:text-amber-200">
+                  GridHelm cannot resolve this conflict. Run <code>git status</code> in a terminal, resolve it there, then refresh GridHelm.
+                </p>
+              )}
 
               {concurrentViewer && (
                 <div className="px-4 py-2 bg-amber-500/10 border-b border-amber-500/20 flex items-center gap-2 text-xs text-amber-800 dark:text-amber-200">
@@ -800,7 +827,7 @@ export function CodePanel({
                   <textarea
                     aria-label={`Code editor for ${activeFile.path}`}
                     value={draft}
-                    readOnly={saving}
+                    readOnly={saving || unsupportedConflict}
                     onChange={(e) => setDraft(e.target.value)}
                     onKeyDown={(e) => {
                       if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 's') {
@@ -860,7 +887,9 @@ export function CodePanel({
                         Visual Merge Resolver · {activeFile.path}
                       </h3>
                       <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
-                        Conflict with incoming change ({activeFile.incomingAuthor || 'upstream'}). Choose a resolution without raw conflict markers.
+                        {activeFile.rebaseConflict
+                          ? 'Pull paused while replaying your local commit. Choose which version to keep.'
+                          : 'Choose which version of this conflict to keep.'}
                       </p>
                     </div>
                     <div className="flex flex-wrap items-center gap-2">
@@ -869,7 +898,7 @@ export function CodePanel({
                         onClick={() => onResolveConflict(activeFile.path, 'current')}
                         className="glass-btn px-3 py-1.5 text-xs cursor-pointer"
                       >
-                        Accept Current
+                        {rebase ? 'Keep Upstream' : rebase === false ? 'Accept Current' : 'Keep Left'}
                       </button>
                       <button
                         type="button"
@@ -877,7 +906,7 @@ export function CodePanel({
                         className="glass-btn-primary px-3 py-1.5 text-xs cursor-pointer"
                       >
                         <Check className="w-3.5 h-3.5" />
-                        <span>Accept Incoming</span>
+                        <span>{rebase ? 'Keep My Commit' : rebase === false ? 'Accept Incoming' : 'Keep Right'}</span>
                       </button>
                       <button
                         type="button"
@@ -892,7 +921,7 @@ export function CodePanel({
                   <div className="grid grid-cols-1 md:grid-cols-2 gap-4 font-mono text-xs">
                     <div className="rounded-xl border border-slate-900/[0.08] dark:border-white/[0.08] overflow-hidden">
                       <div className="px-3 py-2 bg-slate-900/[0.04] dark:bg-white/[0.04] font-sans text-xs font-medium text-slate-700 dark:text-slate-200">
-                        Your Worktree
+                        {currentLabel}
                       </div>
                       <pre className="p-3 overflow-x-auto text-slate-800 dark:text-slate-200 leading-relaxed max-h-[340px]">
                         {activeFile.content}
@@ -900,7 +929,7 @@ export function CodePanel({
                     </div>
                     <div className="rounded-xl border border-blue-500/25 overflow-hidden">
                       <div className="px-3 py-2 bg-blue-500/10 font-sans text-xs font-medium text-blue-800 dark:text-blue-200">
-                        Incoming Change
+                        {incomingLabel}
                       </div>
                       <pre className="p-3 overflow-x-auto text-slate-800 dark:text-slate-200 leading-relaxed max-h-[340px]">
                         {activeFile.incomingContent}

@@ -1,7 +1,7 @@
 import { lazy, Suspense, useCallback, useEffect, useRef, useState } from 'react';
 import type { EditorDraft } from './components/CodePanel';
 import { AnimatePresence, motion } from 'motion/react';
-import type { ClusterState, EditMode, PanelId, SlurmJob } from './types/cluster';
+import type { ClusterState, EditMode, GitPushTarget, PanelId, SlurmJob } from './types/cluster';
 import { LoginScreen } from './components/LoginScreen';
 import { TopBar } from './components/TopBar';
 import { Sidebar } from './components/Sidebar';
@@ -24,6 +24,8 @@ interface ActionResult {
   conflict?: boolean;
   serverContent?: string;
   savedMtimeMs?: number;
+  syncPaused?: boolean;
+  target?: GitPushTarget;
   job?: { id: string; snapshotId?: string };
 }
 
@@ -180,7 +182,7 @@ export default function App() {
           return { ok: false, status: 401, error: 'Session expired' };
         }
         const result = await readActionResponse(res);
-        if (res.ok && result.state) setState(result.state);
+        if (result.state) setState(result.state);
         return result;
       } catch {
         return { ok: false, status: 0, error: 'Could not reach the workspace.' };
@@ -386,6 +388,7 @@ export default function App() {
                       expectedMtimeMs,
                       ...options,
                     });
+                    if (res.syncPaused) return { syncPaused: true };
                     if (res.conflict) {
                       if (res.serverContent === undefined) showToast(res.error || 'The file changed outside GridHelm.');
                       return { conflict: true, serverContent: res.serverContent };
@@ -414,19 +417,27 @@ export default function App() {
                   onSwitchMode={async (editMode: EditMode) => {
                     await postAction('/api/cluster/mode', { editMode });
                   }}
-                  onCommit={async (message, paths) => {
-                    const res = await postAction('/api/cluster/git/commit', { message, paths });
-                    showToast(res.ok ? 'Committed selected files' : res.error || res.output || 'Commit failed');
+                  onCommit={async (message, paths, expectedBranch) => {
+                    const res = await postAction('/api/cluster/git/commit', { message, paths, expectedBranch });
+                    showToast(res.ok ? res.warning || 'Committed selected files' : res.error || 'Commit failed');
                     return res.ok;
                   }}
                   onPullIncoming={async () => {
                     const res = await postAction('/api/cluster/git/pull');
-                    if (res.ok) showToast('Pulled commits');
+                    if (res.ok) showToast(res.warning || 'Pulled commits');
                     else showToast(res.error || 'Pull failed');
                   }}
                   onPush={async () => {
-                    const res = await postAction('/api/cluster/git/push');
-                    if (res.ok) showToast(`Pushed ${state.currentBranch}`);
+                    const preview = await postAction('/api/cluster/git/push-target');
+                    if (!preview.ok || !preview.target) {
+                      showToast(preview.error || 'Could not find a push destination');
+                      return;
+                    }
+                    const { target } = preview;
+                    const destination = `${target.remote}/${target.destination.slice('refs/heads/'.length)}`;
+                    if (!window.confirm(`Push ${target.source.slice('refs/heads/'.length)} to ${destination}?`)) return;
+                    const res = await postAction('/api/cluster/git/push', { target });
+                    if (res.ok) showToast(res.warning || `Pushed to ${destination}`);
                     else showToast(res.error || 'Push failed');
                   }}
                   onCopyShareLink={handleCopyShareLink}
