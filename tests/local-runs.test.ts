@@ -2,15 +2,18 @@ import assert from 'node:assert/strict';
 import { execFileSync, spawn } from 'node:child_process';
 import { once } from 'node:events';
 import fs from 'node:fs/promises';
+import { createServer } from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
 import test, { type TestContext } from 'node:test';
 import { setTimeout as delay } from 'node:timers/promises';
 import { enforceLocalSnapshotBudget, prepareLocalSnapshot } from '../localSnapshot.ts';
+import { isMlflowReady } from '../sshTunnel.ts';
 import { CLUSTER_AGENT_PY } from '../src/data/agentScript.ts';
 import type { ClusterState, ExperimentRun, GitPushTarget, SlurmJob } from '../src/types/cluster.ts';
 
 const origin = 'http://127.0.0.1:3000';
+let launchKey = '';
 
 async function startServer(t: TestContext, options: { restrictPath?: boolean; controlledClock?: boolean; pathPrefix?: string } = {}) {
   const parent = await fs.mkdtemp(path.join(os.tmpdir(), 'gridhelm-local-run-test-'));
@@ -52,8 +55,14 @@ async function startServer(t: TestContext, options: { restrictPath?: boolean; co
   let output = '';
   stderr.on('data', (chunk) => { output += chunk; });
   await new Promise<void>((resolve, reject) => {
+    let startup = '';
     stdout.on('data', (chunk) => {
-      if (String(chunk).includes('GridHelm workspace server listening')) resolve();
+      startup += String(chunk);
+      const key = startup.match(/GridHelm workspace server listening on [^\n]+?\/#key=([a-f0-9]{64})/);
+      if (key) {
+        launchKey = key[1];
+        resolve();
+      }
     });
     child.once('close', () => reject(new Error(output || 'GridHelm exited before starting')));
   });
@@ -63,7 +72,7 @@ async function startServer(t: TestContext, options: { restrictPath?: boolean; co
 async function request<T>(route: string, token?: string, body?: unknown): Promise<T> {
   const response = await fetch(origin + route, {
     method: body === undefined ? 'GET' : 'POST',
-    headers: { ...(token && { Authorization: 'Bearer ' + token }), 'Content-Type': 'application/json' },
+    headers: { ...(token && { Authorization: 'Bearer ' + token }), ...(route === '/api/auth/login' && { 'X-GridHelm-Launch-Key': launchKey }), 'Content-Type': 'application/json' },
     body: body === undefined ? undefined : JSON.stringify(body),
   });
   const result = await response.json();
@@ -95,6 +104,14 @@ async function waitForJob(token: string, id: string): Promise<SlurmJob> {
 
 test('production protects workspace requests and sets a browser script policy', { timeout: 15000 }, async (t) => {
   const { workspace } = await startServer(t);
+  const body = JSON.stringify({ mode: 'local', user: 'test', workspacePath: workspace });
+  for (const key of ['', '0'.repeat(64)]) {
+    const denied = await fetch(origin + '/api/auth/login', {
+      method: 'POST', headers: { 'Content-Type': 'application/json', 'X-GridHelm-Launch-Key': key }, body,
+    });
+    assert.equal(denied.status, 403);
+    assert.match((await denied.json()).error, /link.*terminal/i);
+  }
   const token = await login(workspace);
   const url = origin + '/api/cluster/state';
   const headers = { Authorization: 'Bearer ' + token };
@@ -113,6 +130,62 @@ test('production protects workspace requests and sets a browser script policy', 
 
   await request('/api/auth/logout', token, {});
   assert.equal((await fetch(url, { headers })).status, 401);
+});
+
+test('SSH uses hardened options and reconnect reports an unavailable agent', {
+  skip: process.platform === 'win32', timeout: 15000,
+}, async (t) => {
+  const tools = await fs.mkdtemp(path.join(os.tmpdir(), 'gridhelm-ssh-tools-'));
+  t.after(() => fs.rm(tools, { recursive: true, force: true }));
+  await fs.writeFile(path.join(tools, 'ssh'), `#!/usr/bin/env node
+const fs = require('node:fs');
+const path = require('node:path');
+const failed = () => fs.existsSync(path.join(__dirname, 'offline'));
+fs.writeFileSync(path.join(__dirname, 'args'), JSON.stringify(process.argv.slice(2)));
+if (failed()) process.exit(1);
+require('node:readline').createInterface({ input: process.stdin }).on('line', (line) => {
+  const { id } = JSON.parse(line);
+  console.log(JSON.stringify(failed() ? { id, error: 'Agent unavailable' } : { id, result: { protocolVersion: 3 } }));
+});
+`, { mode: 0o700 });
+  await startServer(t, { pathPrefix: tools });
+  const { token } = await request<{ token: string }>('/api/auth/login', undefined, {
+    mode: 'ssh', user: 'test', host: 'server.example', workspacePath: '~/workspace',
+  });
+  const args: string[] = JSON.parse(await fs.readFile(path.join(tools, 'args'), 'utf8'));
+  for (const option of ['StrictHostKeyChecking=yes', 'ForwardAgent=no', 'ClearAllForwardings=yes', '-x']) {
+    assert.ok(args.includes(option), option);
+  }
+  await fs.writeFile(path.join(tools, 'offline'), '');
+  const response = await fetch(origin + '/api/cluster/reconnect', {
+    method: 'POST', headers: { Authorization: 'Bearer ' + token, 'Content-Type': 'application/json' }, body: '{}',
+  });
+  assert.equal(response.status, 502);
+  const result = await response.json();
+  assert.equal(result.state.connection.sshConnected, false);
+  assert.equal(result.state.connection.mlflowTunnelOpen, false);
+});
+
+test('MLflow readiness requires a successful health response from the service', async (t) => {
+  let status = 200;
+  let body = 'OK';
+  const service = createServer((request, response) => {
+    assert.equal(request.url, '/health');
+    response.writeHead(status);
+    response.end(body);
+  });
+  t.after(() => service.close());
+  service.listen(0, '127.0.0.1');
+  await once(service, 'listening');
+  const address = service.address();
+  assert.ok(address && typeof address !== 'string');
+
+  assert.equal(await isMlflowReady(address.port), true);
+  status = 503;
+  assert.equal(await isMlflowReady(address.port), false);
+  status = 200;
+  body = '<html>Other service</html>';
+  assert.equal(await isMlflowReady(address.port), false);
 });
 
 test('local and SSH agent resolutions preserve indentation and stage only the resolved file', { timeout: 15000 }, async (t) => {
