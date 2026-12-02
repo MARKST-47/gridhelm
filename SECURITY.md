@@ -1,30 +1,17 @@
 # Security
 
-GridHelm is a single-user app that listens on `127.0.0.1`. Keep it on your
-machine and use trusted workspaces and scripts. Local jobs and Git hooks run
-with your local account's permissions. Cluster jobs and file operations use
-your SSH account's permissions.
+- Keep GridHelm on loopback (`127.0.0.1`) and keep its printed launch link
+  private. Use trusted workspaces and scripts. Local jobs and Git hooks use
+  your local account. SSH actions use your cluster account.
+- Verify SSH host keys, including jump hosts. If you reuse a connection for
+  MFA, keep its OpenSSH control socket in a private directory.
+- Use a trusted project group for shared workspaces. Keep private run data
+  under owner-only permissions and review copies created with older agents.
+- Use MLflow authentication on a shared machine. Other local users can reach
+  its forwarded port while the tunnel is open.
 
-Open the private link printed when GridHelm starts. It authorizes sign-in for
-that launch. Keep the link and terminal output private. The SSH workspace
-and MLflow connections require a verified destination host key. Jump hosts
-use their own OpenSSH configuration.
+## Limits
 
-MLflow is forwarded to a separate local port. Any local account that knows
-that address can reach the forwarded service while the tunnel is open. Use
-MLflow's own authentication for sensitive data on a shared machine.
-
-## Shared cluster workspaces
-
-Use a trusted project group and configure inherited group access for shared
-`.hub/` directories. New snapshots, working copies, private job records, and
-run notes are owner-only on the cluster. Review permissions on copies made
-with older versions. Use the current agent from the [setup guide](README.md#ssh-setup).
-
-## Current limits
-
-- File saves check for changes, but concurrent edits can still race.
-- Local cancellation stops the tracked Python process. Descendant processes can
-  keep running.
-- Live Slurm and two-user shared-storage behavior still need verification on
-  the target cluster.
+Concurrent edits can still race. Local cancellation stops the tracked Python
+process, and descendants may keep running. Log previews redact common secrets.
+Keep credentials out of logs and batch scripts.
