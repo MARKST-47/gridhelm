@@ -4,7 +4,6 @@ import path from 'path';
 import os from 'os';
 import fs from 'fs';
 import crypto from 'crypto';
-import net from 'net';
 import { execFile, spawn, type ChildProcess, type ChildProcessWithoutNullStreams } from 'child_process';
 import { promisify } from 'util';
 import dotenv from 'dotenv';
@@ -15,6 +14,7 @@ import { makeSlurmScript, parseJobRequest } from './slurm.ts';
 import { matchesSlurmAction, observeSlurmQueue, reconcileSlurmState, sameSlurmRecord, schedulerState } from './slurmStatus.ts';
 import { CLUSTER_AGENT_PY } from './src/data/agentScript.ts';
 import { parseSshWorkspace } from './sshWorkspace.ts';
+import { isMlflowReady, startMlflowTunnel } from './sshTunnel.ts';
 import type {
   ActivityEvent,
   ClusterConnectionMode,
@@ -43,6 +43,7 @@ const execFileAsync = promisify(execFile);
 const app = express();
 const PORT = 3000;
 const HOST = '127.0.0.1';
+const launchKey = crypto.randomBytes(32).toString('hex');
 const MAX_EDITOR_BYTES = 2 * 1024 * 1024;
 const PRODUCTION_CSP = [
   "default-src 'none'",
@@ -146,7 +147,7 @@ interface SessionContext {
   selectedFilePath: string | null;
   sseClients: Set<express.Response>;
   sshProcess: ChildProcessWithoutNullStreams | null;
-  mlflowForwardProcess: ChildProcess | null;
+  mlflowTunnel: ReturnType<typeof startMlflowTunnel> | null;
   sshBuffer: string;
   rpcSeq: number;
   pendingRpc: Map<number, { resolve: (val: unknown) => void; reject: (err: Error) => void; timer: NodeJS.Timeout }>;
@@ -275,10 +276,8 @@ function closeSshProcesses(session: SessionContext) {
     session.sshProcess.kill();
     session.sshProcess = null;
   }
-  if (session.mlflowForwardProcess) {
-    session.mlflowForwardProcess.kill();
-    session.mlflowForwardProcess = null;
-  }
+  session.mlflowTunnel?.close();
+  session.state.connection.mlflowTunnelOpen = false;
   session.sshBuffer = '';
 }
 
@@ -1156,7 +1155,9 @@ function connectSsh(session: SessionContext): Promise<void> {
   if (session.sshProcess && session.state.connection.sshConnected) return Promise.resolve();
   session.connectionPending = (async () => {
     if (!session.sshArgs) throw new Error('SSH connection settings are unavailable');
-    const child = spawn('ssh', session.sshArgs, { shell: false });
+    const child = spawn('ssh', [
+      '-S', 'none', '-o', 'ControlMaster=no', '-o', 'ClearAllForwardings=yes', ...session.sshArgs,
+    ], { shell: false });
     session.sshProcess = child;
     let stderr = '';
     const disconnected = (message: string) => {
@@ -1604,6 +1605,11 @@ app.get('/api/cluster/agent.py', (_req, res) => {
 });
 
 post('/api/auth/login', async (req, res) => {
+  const key = req.get('X-GridHelm-Launch-Key') || '';
+  if (!/^[a-f0-9]{64}$/.test(key) || !crypto.timingSafeEqual(Buffer.from(key), Buffer.from(launchKey))) {
+    res.status(403).json({ error: 'Open the GridHelm link printed in your terminal, then try again.' });
+    return;
+  }
   const { mode, user, host, port, jumpHost, workspacePath, initIfEmpty } = req.body ?? {};
   if (mode !== 'ssh' && mode !== 'local') {
     res.status(400).json({ error: 'Connection mode must be "ssh" or "local".' });
@@ -1667,7 +1673,7 @@ post('/api/auth/login', async (req, res) => {
     selectedFilePath: null,
     sseClients: new Set(),
     sshProcess: null,
-    mlflowForwardProcess: null,
+    mlflowTunnel: null,
     sshBuffer: '',
     rpcSeq: 0,
     pendingRpc: new Map(),
@@ -1749,6 +1755,11 @@ post('/api/auth/login', async (req, res) => {
 
   const remoteArgs = [
     '-o', 'BatchMode=yes',
+    '-o', 'StrictHostKeyChecking=yes',
+    '-o', 'ForwardAgent=no',
+    '-o', 'PermitLocalCommand=no',
+    '-x',
+    '-T',
     '-o', 'ConnectTimeout=6',
     '-o', 'ServerAliveInterval=30',
     '-p', String(cleanPort),
@@ -2694,61 +2705,53 @@ post('/api/cluster/metrics/log', requireAuth, (req, res) => {
   res.json({ ok: true, state: session.state });
 });
 
-post('/api/cluster/mlflow/tunnel', requireAuth, (req, res) => {
+post('/api/cluster/mlflow/tunnel', requireAuth, async (req, res) => {
   const session = getCtx(req);
   const nextOpen = !session.state.connection.mlflowTunnelOpen;
 
   if (session.mode === 'ssh') {
-    if (nextOpen && !session.mlflowForwardProcess) {
-      const args = ['-N', '-o', 'BatchMode=yes', '-o', 'ExitOnForwardFailure=yes', '-p', String(session.state.connection.sshPort ?? 22),
-        '-L', '127.0.0.1:5000:127.0.0.1:5000'];
-      if (session.state.connection.jumpHost) args.push('-J', session.state.connection.jumpHost);
-      args.push(`${session.state.connection.user}@${session.state.connection.host}`);
-      const fwd = spawn('ssh', args, { shell: false, stdio: 'ignore' });
-      session.mlflowForwardProcess = fwd;
-      const clearTunnel = () => {
-        if (session.mlflowForwardProcess === fwd) {
-          session.mlflowForwardProcess = null;
+    if (!nextOpen) {
+      session.mlflowTunnel?.close();
+      res.json({ ok: true, state: session.state });
+      return;
+    }
+    if (!session.state.connection.sshConnected || !session.sshArgs) {
+      res.status(503).json({ error: 'Reconnect the SSH workspace before opening MLflow.' });
+      return;
+    }
+    try {
+      if (!session.mlflowTunnel) {
+        const [target] = session.sshArgs.slice(-2);
+        // The tunnel shares the agent’s SSH policy and installs its own forward via the control socket.
+        const tunnel = startMlflowTunnel(session.sshArgs.slice(0, -2), target, () => {
+          if (session.mlflowTunnel !== tunnel) return;
+          session.mlflowTunnel = null;
           session.state.connection.mlflowTunnelOpen = false;
           broadcastState(session);
-        }
-      };
-      fwd.on('error', clearTunnel);
-      fwd.on('exit', clearTunnel);
-    } else if (!nextOpen && session.mlflowForwardProcess) {
-      session.mlflowForwardProcess.kill();
-      session.mlflowForwardProcess = null;
-    }
-    session.state.connection.mlflowTunnelOpen = nextOpen;
-    broadcastState(session);
-    res.json({ ok: true, state: session.state });
-    return;
-  }
-
-  // Local mode: probe port 5000 honestly
-  if (nextOpen) {
-    const sock = net.createConnection({ host: '127.0.0.1', port: 5000 });
-    sock.setTimeout(900);
-    sock.on('connect', () => {
-      sock.destroy();
+        });
+        session.mlflowTunnel = tunnel;
+      }
+      const tunnel = session.mlflowTunnel;
+      const url = await tunnel.ready;
+      if (session.mlflowTunnel !== tunnel) throw new Error('Tunnel closed');
+      session.state.connection.mlflowLocalUrl = url;
       session.state.connection.mlflowTunnelOpen = true;
       broadcastState(session);
       res.json({ ok: true, state: session.state });
-    });
-    sock.on('error', () => {
-      sock.destroy();
-      res.status(503).json({
-        error: 'No MLflow server detected on 127.0.0.1:5000. Run "mlflow ui --port 5000" or use the built-in mini-chart logger.',
-      });
-    });
-    sock.on('timeout', () => {
-      sock.destroy();
-      res.status(503).json({ error: 'Timed out checking 127.0.0.1:5000.' });
+    } catch {
+      res.status(503).json({ error: 'Could not open MLflow. Check that MLflow is running on the server and SSH port forwarding is allowed.', state: session.state });
+    }
+    return;
+  }
+
+  if (nextOpen && !await isMlflowReady(5000)) {
+    res.status(503).json({
+      error: 'MLflow is not ready on port 5000. Start it with "mlflow server --port 5000" and try again.',
     });
     return;
   }
 
-  session.state.connection.mlflowTunnelOpen = false;
+  session.state.connection.mlflowTunnelOpen = nextOpen;
   broadcastState(session);
   res.json({ ok: true, state: session.state });
 });
@@ -2757,9 +2760,24 @@ post('/api/cluster/reconnect', requireAuth, async (req, res) => {
   const session = getCtx(req);
   if (session.mode === 'ssh') {
     try {
+      const process = session.sshProcess;
+      if (process && session.state.connection.sshConnected && !session.connectionPending) {
+        try {
+          await callAgent(session, 'ping');
+          await refreshSshState(session);
+        } catch {
+          if (session.sshProcess === process) {
+            closeSshProcesses(session);
+            session.state.connection.sshConnected = false;
+          }
+        }
+      }
       await connectSsh(session);
     } catch {
       session.state.connection.sshConnected = false;
+      broadcastState(session);
+      res.status(502).json({ error: 'SSH reconnect failed. Check the connection and agent setup, then try again.', state: session.state });
+      return;
     }
   } else {
     await refreshLocalState(session);
@@ -2889,6 +2907,12 @@ post('/api/diagnose', requireAuth, (req, res) => {
 
 async function startServer() {
   const httpServer = http.createServer(app);
+  for (const [signal, status] of [['SIGINT', 130], ['SIGTERM', 143]] as const) {
+    process.once(signal, () => {
+      for (const session of sessions.values()) closeSshProcesses(session);
+      process.exit(status);
+    });
+  }
 
   if (process.env.NODE_ENV !== 'production') {
     const { createServer: createViteServer } = await import('vite');
@@ -2921,7 +2945,7 @@ async function startServer() {
   app.use(handleError);
 
   httpServer.listen(PORT, HOST, () => {
-    console.log(`GridHelm workspace server listening on http://${HOST}:${PORT}`);
+    console.log(`GridHelm workspace server listening on http://${HOST}:${PORT}/#key=${launchKey}`);
   });
 }
 
