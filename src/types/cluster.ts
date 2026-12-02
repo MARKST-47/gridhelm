@@ -30,8 +30,8 @@ export interface WorkspaceFile {
   modifiedAtMs: number;
   sizeBytes: number;
   hasConflict?: boolean;
+  rebaseConflict?: boolean;
   incomingContent?: string;
-  incomingAuthor?: string;
   notes?: FileNote[];
 }
 
@@ -42,6 +42,13 @@ export interface GitCommit {
   message: string;
   timestamp: string;
   branch: string;
+}
+
+export interface GitPushTarget {
+  source: string;
+  remote: string;
+  destination: string;
+  endpointId: string;
 }
 
 export interface IncomingUpdate {

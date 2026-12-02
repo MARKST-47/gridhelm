@@ -120,11 +120,15 @@ def read_file(rel_path: str):
     rc_ours, ours, _ = run_cmd(["git", "show", f":2:{rel_path}"], trim=False)
     rc_theirs, theirs, _ = run_cmd(["git", "show", f":3:{rel_path}"], trim=False)
     has_conflict = rc_ours == 0 and rc_theirs == 0
+    rc_dir, git_dir, _ = run_cmd(["git", "rev-parse", "--absolute-git-dir"]) if has_conflict else (1, "", "")
     return {
         "path": rel_path,
         "content": ours if has_conflict else content,
         "headContent": head_content if rc == 0 else content,
         "hasConflict": has_conflict,
+        "rebaseConflict": (
+            (Path(git_dir) / "rebase-merge").is_dir() or (Path(git_dir) / "rebase-apply" / "rebasing").is_file()
+        ) if rc_dir == 0 else None,
         "incomingContent": theirs if has_conflict else None,
         "mtimeMs": int(stat.st_mtime * 1000),
         "sizeBytes": stat.st_size,
@@ -167,13 +171,23 @@ def write_file(rel_path: str, content: str, expected_mtime_ms=None, create_only=
     return {"ok": True, "mtimeMs": int(stat.st_mtime * 1000), "sizeBytes": stat.st_size}
 
 
+def current_branch():
+    rc, ref, _ = run_cmd(["git", "symbolic-ref", "--quiet", "HEAD"])
+    if rc == 0 and ref.startswith("refs/heads/"):
+        return ref[len("refs/heads/"):]
+    standalone = not os.environ.get("GIT_DIR") and not any(
+        os.path.lexists(parent / ".git") for parent in (WORKSPACE_ROOT, *WORKSPACE_ROOT.parents)
+    )
+    return "main" if standalone else None
+
+
 def git_overview():
-    _, branch, _ = run_cmd(["git", "rev-parse", "--abbrev-ref", "HEAD"])
+    branch = current_branch() or "HEAD"
     _, branches_raw, _ = run_cmd(["git", "branch", "--format=%(refname:short)"])
     _, status_raw, _ = run_cmd(
         ["git", "status", "--porcelain=v1", "-z", "--no-renames", "--untracked-files=all"], trim=False,
     )
-    _, log_raw, _ = run_cmd(["git", "log", "-n", "12", "--pretty=format:%H|%h|%an|%s|%cr"])
+    _, log_raw, _ = run_cmd(["git", "log", "-z", "-n", "12", "--pretty=format:%H%x00%h%x00%an%x00%s%x00%cr"], trim=False)
     dirty_paths = []
     conflict_paths = []
     for line in status_raw.split(chr(0)):
@@ -186,17 +200,14 @@ def git_overview():
         else:
             dirty_paths.append(p)
     commits = []
-    for line in log_raw.splitlines():
-        parts = line.split("|", 4)
-        if len(parts) == 5:
-            commits.append({
-                "hash": parts[0], "shortHash": parts[1],
-                "author": parts[2], "message": parts[3],
-                "timestamp": parts[4], "branch": branch or "main",
-            })
+    fields = log_raw.split(chr(0))
+    for i in range(0, len(fields) - 4, 5):
+        commit, short, author, message, timestamp = fields[i:i + 5]
+        commits.append({"hash": commit, "shortHash": short, "author": author or "unknown",
+                        "message": message, "timestamp": timestamp, "branch": branch})
     return {
-        "currentBranch": branch or "main",
-        "branches": [b for b in branches_raw.splitlines() if b] or [branch or "main"],
+        "currentBranch": branch,
+        "branches": [b for b in branches_raw.splitlines() if b] or [branch],
         "dirtyPaths": dirty_paths,
         "conflictPaths": conflict_paths,
         "commits": commits,
@@ -257,41 +268,49 @@ def resolve_conflict(rel_path, resolution):
     return {"ok": True}
 
 
-def commit_reviewed_paths(message, paths):
+def commit_reviewed_paths(message, paths, expected_branch):
+    if not expected_branch or current_branch() != expected_branch:
+        return {"ok": False, "branchChanged": True}
     if not isinstance(paths, list) or not paths or any(not isinstance(p, str) or not p for p in paths):
-        return {"ok": False, "output": "Select the files to include before committing."}
+        return {"ok": False, "reason": "selection_changed"}
     if any(is_protected_git_path(p) for p in paths):
-        return {"ok": False, "output": "Private workspace files cannot be committed through GridHelm."}
+        return {"ok": False}
     for path in paths:
         target = resolve_safe_path(path)
         if target.is_dir() or target.relative_to(WORKSPACE_ROOT).as_posix() != path:
-            return {"ok": False, "output": "Select individual files to commit."}
+            return {"ok": False, "reason": "selection_changed"}
 
     pathspec = ["git", "--literal-pathspecs"]
     staged_args = ["git", "diff", "--cached", "--no-renames", "--name-only", "-z", "--"]
-    rc, staged, err = run_cmd(staged_args, trim=False)
+    rc, staged, _ = run_cmd(staged_args, trim=False)
     if rc:
-        return {"ok": False, "output": err}
+        return {"ok": False}
     if set(filter(None, staged.split(chr(0)))) - set(paths):
-        return {"ok": False, "output": "Other files are already staged. Review them before committing."}
+        return {"ok": False, "reason": "other_staged_files"}
 
-    rc, known, err = run_cmd(
+    rc, known, _ = run_cmd(
         pathspec + ["ls-files", "--cached", "--others", "--exclude-standard", "-z", "--"] + paths, trim=False,
     )
     if rc or set(filter(None, known.split(chr(0)))) != set(paths):
-        return {"ok": False, "output": err or "One or more reviewed paths are no longer available."}
-    rc, out, err = run_cmd(pathspec + ["add", "-A", "--"] + paths)
+        return {"ok": False, "reason": "selection_changed"}
+    if current_branch() != expected_branch:
+        return {"ok": False, "branchChanged": True}
+    rc, _, _ = run_cmd(pathspec + ["add", "-A", "--"] + paths)
     if rc:
-        return {"ok": False, "output": err or out}
+        return {"ok": False}
 
-    rc, staged, err = run_cmd(staged_args, trim=False)
+    rc, staged, _ = run_cmd(staged_args, trim=False)
     staged_paths = set(filter(None, staged.split(chr(0))))
     if rc or staged_paths - set(paths):
-        return {"ok": False, "output": err or "Staged files changed. Review the Git index and retry."}
+        return {"ok": False, "reason": "other_staged_files"}
     if not staged_paths:
-        return {"ok": False, "output": "The selected files have no changes to commit."}
-    rc, out, err = run_cmd(pathspec + ["commit", "--only", "-m", message, "--"] + paths)
-    return {"ok": rc == 0, "output": out or err}
+        return {"ok": False, "reason": "selection_changed"}
+    if current_branch() != expected_branch:
+        return {"ok": False, "branchChanged": True}
+    rc, _, _ = run_cmd(pathspec + ["commit", "--only", "-m", message, "--"] + paths)
+    if rc < 0:
+        return {"ok": False, "interrupted": True}
+    return {"ok": rc == 0}
 
 
 def snapshot_path(snap_id: str):
@@ -1071,6 +1090,28 @@ def read_hub_state():
     return {"team": team, "activities": activities}
 
 
+def git_push_target():
+    rc, source, _ = run_cmd(["git", "symbolic-ref", "--quiet", "HEAD"])
+    if rc or not source.startswith("refs/heads/"):
+        raise ValueError("Check out a branch before pushing.")
+    rc, tracking, _ = run_cmd(["git", "for-each-ref", "--format=%(upstream:remotename)%00%(upstream:remoteref)%00%(push:remotename)", "--", source])
+    fields = tracking.split(chr(0))
+    if rc or len(fields) != 3 or not fields[0] or fields[0] == "." or not fields[1].startswith("refs/heads/"):
+        raise ValueError("Set an upstream remote branch in Git before pushing.")
+    remote, destination, push_remote = fields
+    if push_remote and push_remote != remote:
+        raise ValueError("This branch uses a separate push remote. Push it from a terminal.")
+    rc, remotes, _ = run_cmd(["git", "remote"])
+    if rc or remote not in remotes.splitlines():
+        raise ValueError("The configured upstream remote is unavailable.")
+    rc, endpoints, _ = run_cmd(["git", "remote", "get-url", "--push", "--all", "--", remote], trim=False)
+    urls = [url for url in endpoints.split("\\n") if url]
+    if rc or len(urls) != 1:
+        raise ValueError("GridHelm requires a remote with one push URL.")
+    endpoint_id = hashlib.sha256(urls[0].encode("utf-8", errors="surrogateescape")).hexdigest()
+    return {"source": source, "remote": remote, "destination": destination, "endpointId": endpoint_id}
+
+
 def handle_request(req):
     method = req.get("method")
     params = req.get("params", {})
@@ -1092,12 +1133,20 @@ def handle_request(req):
         return read_file(params["path"])
     if method == "write_file":
         return write_file(params["path"], params["content"], params.get("expectedMtimeMs"), params.get("createOnly", False))
-    if method == "sync_file":
-        return write_file(params["path"], params["content"], params.get("expectedMtimeMs"), sync=True)
+    if method in {"write_branch_file", "sync_branch_file"}:
+        sync = method == "sync_branch_file" or params.get("sync") is True
+        current = current_branch()
+        if current is None or current != params.get("expectedBranch"):
+            return {"branchChanged": True, "syncPaused": sync,
+                    "error": "The branch no longer matches this edit. Switch back to the original branch before saving."}
+        return write_file(params["path"], params["content"], params.get("expectedMtimeMs"), sync=sync)
     if method == "git_overview":
         return git_overview()
-    if method == "git_commit":
-        return commit_reviewed_paths(params["message"], params.get("paths"))
+    if method == "git_commit_branch":
+        try:
+            return commit_reviewed_paths(params["message"], params.get("paths"), params.get("expectedBranch"))
+        except subprocess.TimeoutExpired:
+            return {"ok": False, "interrupted": True}
     if method == "resolve_conflict":
         return resolve_conflict(params["path"], params["resolution"])
     if method == "git_checkout":
@@ -1108,11 +1157,23 @@ def handle_request(req):
         rc, out, err = run_cmd(args)
         return {"ok": rc == 0, "output": out or err}
     if method == "git_pull":
-        rc, out, err = run_cmd(["git", "pull", "--rebase"])
-        return {"ok": rc == 0, "output": out or err}
-    if method == "git_push":
-        rc, out, err = run_cmd(["git", "push"])
-        return {"ok": rc == 0, "output": out or err}
+        try:
+            rc, _, _ = run_cmd(["git", "pull", "--rebase"], timeout=20)
+        except subprocess.TimeoutExpired:
+            return {"ok": False, "interrupted": True}
+        return {"ok": rc == 0}
+    if method == "git_push_target":
+        return {"target": git_push_target()}
+    if method == "git_push_branch":
+        target = git_push_target()
+        if params.get("target") != target:
+            return {"ok": False, "destinationChanged": True}
+        refspec = target["source"] + ":" + target["destination"]
+        try:
+            rc, _, _ = run_cmd(["git", "push", "--no-mirror", "--no-follow-tags", "--recurse-submodules=no", "--", target["remote"], refspec], timeout=20)
+        except subprocess.TimeoutExpired:
+            return {"ok": False, "interrupted": True}
+        return {"ok": rc == 0}
     if method == "create_snapshot":
         return create_snapshot(params["snapId"], params["entrypoint"])
     if method == "squeue":

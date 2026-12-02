@@ -9,7 +9,7 @@ import { execFile, spawn, type ChildProcess, type ChildProcessWithoutNullStreams
 import { promisify } from 'util';
 import dotenv from 'dotenv';
 import { isLocalRequest, resolveWorkspacePath, validateWorkspacePath } from './workspaceSecurity.ts';
-import { commitReviewedPaths, isProtectedGitPath, readGitChanges } from './gitWorkspace.ts';
+import { CommitBranchChanged, CommitError, CommitInterrupted, commitReviewedPaths, isProtectedGitPath, readGitChanges } from './gitWorkspace.ts';
 import { copyLocalSnapshot, enforceLocalSnapshotBudget, localGitSnapshotCandidates, prepareLocalSnapshot, removeLocalCopy } from './localSnapshot.ts';
 import { makeSlurmScript, parseJobRequest } from './slurm.ts';
 import { matchesSlurmAction, observeSlurmQueue, reconcileSlurmState, sameSlurmRecord, schedulerState } from './slurmStatus.ts';
@@ -26,6 +26,7 @@ import type {
   FolderEntry,
   GitCommit,
   GpuDevice,
+  GitPushTarget,
   IncomingUpdate,
   JobPreset,
   MetricPoint,
@@ -359,13 +360,16 @@ function callAgent(session: SessionContext, method: string, params: Record<strin
     const id = ++session.rpcSeq;
     const submitsJob = method === 'sbatch' || method === 'resubmit_job';
     const resolvesConflict = method === 'resolve_conflict';
+    const pushesGit = method === 'git_push_branch';
+    const pullsGit = method === 'git_pull';
+    const commitsGit = method === 'git_commit_branch';
     // The conflict resolver has a 25 s Git budget. Allow time for SSH to deliver its reply.
     const timer = setTimeout(() => {
       session.pendingRpc.delete(id);
-      reject(new Error(resolvesConflict
+      reject(new Error(pushesGit ? pushUnconfirmed : pullsGit ? pullUnconfirmed : commitsGit ? commitUnconfirmed : resolvesConflict
         ? 'Merge outcome is unconfirmed. GridHelm will refresh Git status.'
         : submitsJob ? 'Slurm submission timed out. Check the queue before retrying.' : 'Agent RPC timed out on ' + method));
-    }, method === 'create_snapshot' ? 120000 : resolvesConflict ? 35000 : submitsJob ? 25000 : 10000);
+    }, method === 'create_snapshot' || commitsGit ? 120000 : resolvesConflict ? 35000 : submitsJob || pushesGit || pullsGit ? 25000 : 10000);
 
     session.pendingRpc.set(id, {
       resolve: (val) => resolve((val as Record<string, unknown>) || {}),
@@ -581,18 +585,115 @@ function persistLocalRun(rootDir: string, run: ExperimentRun) {
 
 // ---------- Local Git & Filesystem Helpers ----------
 
-async function runExec(cmd: string, args: string[], cwd: string, trim = true): Promise<{ ok: boolean; stdout: string; stderr: string }> {
+async function runExec(cmd: string, args: string[], cwd: string, trim = true): Promise<{ ok: boolean; stdout: string; stderr: string; interrupted?: boolean }> {
   try {
     const { stdout, stderr } = await execFileAsync(cmd, args, { cwd, timeout: 12000, maxBuffer: 4 * 1024 * 1024 });
     return { ok: true, stdout: trim ? stdout.trim() : stdout, stderr: stderr.trim() };
   } catch (err: unknown) {
-    const e = err as { stdout?: string; stderr?: string; message?: string };
+    const e = err as { stdout?: string; stderr?: string; message?: string; killed?: boolean; signal?: string };
     return {
       ok: false,
       stdout: (e.stdout || '').trim(),
       stderr: (e.stderr || e.message || 'Command failed').trim(),
+      interrupted: Boolean(e.killed || e.signal),
     };
   }
+}
+
+const workspaceGitWrites = new Set<string>();
+
+function lockWorkspaceGitWrite(rootDir: string) {
+  if (workspaceGitWrites.has(rootDir)) return;
+  workspaceGitWrites.add(rootDir);
+  return () => { workspaceGitWrites.delete(rootDir); };
+}
+
+function isStandaloneWorkspace(rootDir: string): boolean {
+  if (process.env.GIT_DIR) return false;
+  for (let dir = rootDir; ; dir = path.dirname(dir)) {
+    if (fs.lstatSync(path.join(dir, '.git'), { throwIfNoEntry: false })) return false;
+    if (path.dirname(dir) === dir) return true;
+  }
+}
+
+async function currentLocalBranch(rootDir: string) {
+  const result = await runExec('git', ['symbolic-ref', '--quiet', 'HEAD'], rootDir);
+  if (result.ok && result.stdout.startsWith('refs/heads/')) return result.stdout.slice('refs/heads/'.length);
+  return isStandaloneWorkspace(rootDir) ? 'main' : null;
+}
+
+async function runLocalBranchChange(rootDir: string, args: string[]) {
+  const release = lockWorkspaceGitWrite(rootDir);
+  if (!release) return { ok: false, stdout: '', stderr: 'A workspace write is in progress. Try again.', busy: true };
+  try {
+    return await runExec('git', args, rootDir);
+  } finally {
+    release();
+  }
+}
+
+class PushTargetError extends Error {}
+
+const pushFailed = 'Push failed. Check the remote and branch status in your workspace terminal.';
+const pushUnconfirmed = 'Push outcome is unconfirmed. Check the remote branch before retrying.';
+const pushDestinationChanged = 'The branch or push destination changed. Confirm it again.';
+const pullFailed = 'Pull failed. Check the remote and branch status in your workspace terminal.';
+const pullUnconfirmed = 'Pull outcome is unconfirmed. Check Git status in your workspace terminal before retrying.';
+const commitFailed = 'Commit failed. Check Git status in your workspace terminal before retrying.';
+const commitUnconfirmed = 'Commit outcome is unconfirmed. Check your Git history before retrying.';
+const commitBranchChanged = 'The branch changed. Review the files on the current branch before committing.';
+
+async function refreshGitWorkspace(session: SessionContext) {
+  try {
+    if (session.mode === 'ssh') {
+      if (!session.sshProcess || session.sshProcess.killed) return false;
+      await refreshSshState(session);
+    } else {
+      await refreshLocalState(session);
+    }
+    broadcastState(session);
+    return true;
+  } catch {
+    session.nextWorkspaceRefresh = 0;
+    return false;
+  }
+}
+
+async function finishGitSuccess(
+  session: SessionContext,
+  operation: 'Commit' | 'Pull' | 'Push',
+  activity?: { action: string; branch: string },
+) {
+  const followupErrors: string[] = [];
+  if (activity) {
+    try {
+      appendActivityLocal(session, session.state.connection.user, activity.action, activity.branch, 'code');
+    } catch {
+      followupErrors.push('record activity');
+    }
+  }
+  if (!await refreshGitWorkspace(session)) followupErrors.push('refresh the workspace');
+  const warning = followupErrors.length ? `${operation} succeeded, but GridHelm could not ${followupErrors.join(' or ')}.` : undefined;
+  return { ok: true, state: session.state, warning };
+}
+
+async function localPushTarget(rootDir: string): Promise<GitPushTarget> {
+  const branch = await runExec('git', ['symbolic-ref', '--quiet', 'HEAD'], rootDir);
+  const source = branch.stdout;
+  if (!branch.ok || !source.startsWith('refs/heads/')) throw new PushTargetError('Check out a branch before pushing.');
+  const config = await runExec('git', ['for-each-ref', '--format=%(upstream:remotename)%00%(upstream:remoteref)%00%(push:remotename)', '--', source], rootDir);
+  const [remote, destination, pushRemote] = config.stdout.split('\0');
+  if (!config.ok || !remote || remote === '.' || !destination?.startsWith('refs/heads/')) {
+    throw new PushTargetError('Set an upstream remote branch in Git before pushing.');
+  }
+  if (pushRemote && pushRemote !== remote) throw new PushTargetError('This branch uses a separate push remote. Push it from a terminal.');
+  const remotes = await runExec('git', ['remote'], rootDir);
+  if (!remotes.ok || !remotes.stdout.split('\n').includes(remote)) throw new PushTargetError('The configured upstream remote is unavailable.');
+  const endpoints = await runExec('git', ['remote', 'get-url', '--push', '--all', '--', remote], rootDir, false);
+  const urls = endpoints.stdout.split('\n').filter(Boolean);
+  if (!endpoints.ok || urls.length !== 1) throw new PushTargetError('GridHelm requires a remote with one push URL.');
+  const endpointId = crypto.createHash('sha256').update(urls[0]).digest('hex');
+  return { source, remote, destination, endpointId };
 }
 
 function listLocalFolder(rootDir: string, relDir = '.'): FolderEntry[] {
@@ -637,6 +738,7 @@ async function readLocalWorkspaceFile(
     runExec('git', ['show', ':3:' + relPath], rootDir, false),
   ]);
   const hasConflict = oursRes.ok && theirsRes.ok;
+  const gitDir = hasConflict ? await runExec('git', ['rev-parse', '--absolute-git-dir'], rootDir) : null;
 
   return {
     path: relPath,
@@ -649,8 +751,11 @@ async function readLocalWorkspaceFile(
     modifiedAtMs: Math.round(stat.mtimeMs),
     sizeBytes: stat.size,
     hasConflict,
+    rebaseConflict: gitDir?.ok ? (
+      fs.existsSync(path.join(gitDir.stdout, 'rebase-merge')) ||
+      fs.existsSync(path.join(gitDir.stdout, 'rebase-apply', 'rebasing'))
+    ) : undefined,
     incomingContent: hasConflict ? theirsRes.stdout : undefined,
-    incomingAuthor: hasConflict ? 'upstream' : undefined,
     notes: notesByPath[relPath] || [],
   };
 }
@@ -667,6 +772,18 @@ async function getLocalChangedPaths(rootDir: string) {
   return { dirtyPaths, conflictPaths };
 }
 
+const gitLogFormat = '--pretty=format:%H%x00%h%x00%an%x00%s%x00%cr';
+
+function parseGitLog(stdout: string, branch: string): GitCommit[] {
+  const fields = stdout.split('\0');
+  const commits: GitCommit[] = [];
+  for (let i = 0; i + 4 < fields.length; i += 5) {
+    const [hash, shortHash, author, message, timestamp] = fields.slice(i, i + 5);
+    commits.push({ hash, shortHash, author: author || 'unknown', message, timestamp, branch });
+  }
+  return commits;
+}
+
 async function getLocalGitOverview(rootDir: string): Promise<{
   currentBranch: string;
   branches: string[];
@@ -675,43 +792,24 @@ async function getLocalGitOverview(rootDir: string): Promise<{
   commits: GitCommit[];
   incomingUpdate: IncomingUpdate | null;
 }> {
-  const [brRes, brListRes, { dirtyPaths, conflictPaths }, logRes, upstreamRes] = await Promise.all([
-    runExec('git', ['rev-parse', '--abbrev-ref', 'HEAD'], rootDir),
+  const [branch, brListRes, { dirtyPaths, conflictPaths }, logRes, upstreamRes] = await Promise.all([
+    currentLocalBranch(rootDir),
     runExec('git', ['branch', '--format=%(refname:short)'], rootDir),
     getLocalChangedPaths(rootDir),
-    runExec('git', ['log', '-n', '15', '--pretty=format:%H|%h|%an|%s|%cr'], rootDir),
+    runExec('git', ['log', '-z', '-n', '15', gitLogFormat], rootDir, false),
     runExec('git', ['rev-list', '--left-right', '--count', 'HEAD...@{u}'], rootDir),
   ]);
-  const currentBranch = brRes.ok && brRes.stdout ? brRes.stdout : 'main';
+  const currentBranch = branch ?? 'HEAD';
   const branches = brListRes.ok && brListRes.stdout ? brListRes.stdout.split('\n').filter(Boolean) : [currentBranch];
-  const commits: GitCommit[] = [];
-  if (logRes.ok && logRes.stdout) {
-    for (const line of logRes.stdout.split('\n')) {
-      const [hash, shortHash, author, message, timestamp] = line.split('|');
-      if (hash && shortHash) {
-        commits.push({
-          hash,
-          shortHash,
-          author: author || 'unknown',
-          message: message || '',
-          timestamp: timestamp || '',
-          branch: currentBranch,
-        });
-      }
-    }
-  }
+  const commits = logRes.ok ? parseGitLog(logRes.stdout, currentBranch) : [];
 
   let incomingUpdate: IncomingUpdate | null = null;
   if (upstreamRes.ok && upstreamRes.stdout) {
     const parts = upstreamRes.stdout.split(/\s+/);
     const behind = Number(parts[1]) || 0;
     if (behind > 0) {
-      const incLog = await runExec('git', ['log', `HEAD..@{u}`, '-n', '5', '--pretty=format:%H|%h|%an|%s|%cr'], rootDir);
-      const incCommits: GitCommit[] = [];
-      for (const l of incLog.stdout.split('\n').filter(Boolean)) {
-        const [hash, shortHash, author, message, timestamp] = l.split('|');
-        incCommits.push({ hash, shortHash, author, message, timestamp, branch: currentBranch });
-      }
+      const incLog = await runExec('git', ['log', '-z', 'HEAD..@{u}', '-n', '5', gitLogFormat], rootDir, false);
+      const incCommits = incLog.ok ? parseGitLog(incLog.stdout, currentBranch) : [];
       if (incCommits.length > 0) {
         incomingUpdate = {
           branch: currentBranch,
@@ -885,8 +983,8 @@ async function refreshSshSelectedFile(session: SessionContext) {
     modifiedAtMs: Number(f.mtimeMs) || Date.now(),
     sizeBytes: Number(f.sizeBytes) || 0,
     hasConflict: Boolean(f.hasConflict),
+    rebaseConflict: typeof f.rebaseConflict === 'boolean' ? f.rebaseConflict : undefined,
     incomingContent: typeof f.incomingContent === 'string' ? f.incomingContent : undefined,
-    incomingAuthor: f.hasConflict ? 'upstream' : undefined,
     notes: session.state.activeFile?.path === filename ? session.state.activeFile.notes : [],
   };
 }
@@ -1807,30 +1905,39 @@ post('/api/cluster/files/create', requireAuth, async (req, res) => {
 
 post('/api/cluster/files/save', requireAuth, async (req, res) => {
   const session = getCtx(req);
-  const { path: filePath, content, expectedMtimeMs, force, sync } = req.body ?? {};
+  const { path: filePath, content, expectedMtimeMs, force, sync, expectedBranch } = req.body ?? {};
   if (typeof filePath !== 'string' || typeof content !== 'string' ||
+      typeof expectedBranch !== 'string' || !expectedBranch ||
       (expectedMtimeMs !== undefined && !Number.isFinite(expectedMtimeMs)) ||
       (sync === true && (force === true || !Number.isFinite(expectedMtimeMs)))) {
-    res.status(400).json({ error: 'Invalid file path or content' });
+    res.status(400).json({ error: 'A valid file path, content, and original branch are required.' });
     return;
   }
   const expectedRevision = force === true ? undefined : expectedMtimeMs;
 
+  let release: (() => void) | undefined;
   try {
     if (session.mode === 'ssh') {
-      const method = sync === true ? 'sync_file' : 'write_file';
-      const result = await callAgent(session, method, {
+      const result = await callAgent(session, 'write_branch_file', {
         path: filePath,
         content,
         expectedMtimeMs: expectedRevision,
+        expectedBranch,
+        sync: sync === true,
       });
+      if (result.branchChanged) {
+        await refreshSshState(session).catch(() => { session.nextWorkspaceRefresh = 0; });
+        broadcastState(session);
+        res.status(409).json({ ...result, state: session.state });
+        return;
+      }
       if (result.conflict) {
         res.status(409).json(result);
         return;
       }
       if (!result.ok) {
-        throw new Error(result.error === 'Unknown method: sync_file'
-          ? 'Update cluster_agent.py on the server and reconnect before using Local Sync.'
+        throw new Error(result.error === 'Unknown method: write_branch_file'
+          ? 'Update cluster_agent.py on the server and reconnect before saving files.'
           : String(result.error || 'Could not save the file.'));
       }
       await refreshSshState(session).catch(() => {});
@@ -1840,6 +1947,23 @@ post('/api/cluster/files/save', requireAuth, async (req, res) => {
     }
 
     const rootDir = session.state.connection.worktreePath;
+    release = lockWorkspaceGitWrite(rootDir);
+    if (!release) {
+      res.status(409).json({ error: 'A workspace write is in progress. Try again.' });
+      return;
+    }
+    const branch = await currentLocalBranch(rootDir);
+    if (branch !== expectedBranch) {
+      await refreshLocalState(session).catch(() => {});
+      broadcastState(session);
+      res.status(409).json({
+        branchChanged: true,
+        syncPaused: sync === true,
+        error: 'The branch no longer matches this edit. Switch back to the original branch before saving.',
+        state: session.state,
+      });
+      return;
+    }
     const target = resolveSafeWorkspacePath(rootDir, filePath);
     if (typeof expectedRevision === 'number') {
       const stat = fs.lstatSync(target, { throwIfNoEntry: false });
@@ -1879,6 +2003,8 @@ post('/api/cluster/files/save', requireAuth, async (req, res) => {
     res.json({ ok: true, path: filePath, savedMtimeMs, state: session.state });
   } catch (err: unknown) {
     res.status(500).json({ error: err instanceof Error ? err.message : 'Save failed' });
+  } finally {
+    release?.();
   }
 });
 
@@ -1988,7 +2114,7 @@ post('/api/cluster/mode', requireAuth, (req, res) => {
 
 post('/api/cluster/git/commit', requireAuth, async (req, res) => {
   const session = getCtx(req);
-  const { message, paths } = req.body ?? {};
+  const { message, paths, expectedBranch } = req.body ?? {};
   if (typeof message !== 'string' || !message.trim()) {
     res.status(400).json({ error: 'Commit message is required' });
     return;
@@ -1998,28 +2124,59 @@ post('/api/cluster/git/commit', requireAuth, async (req, res) => {
     res.status(400).json({ error: 'Select between 1 and 500 changed files. Private workspace files cannot be committed through GridHelm.' });
     return;
   }
+  if (typeof expectedBranch !== 'string' || !expectedBranch) {
+    res.status(400).json({ error: 'Refresh GridHelm and review the branch before committing.' });
+    return;
+  }
 
   try {
     if (session.mode === 'ssh') {
-      const result = await callAgent(session, 'git_commit', { message: message.trim(), paths });
-      if (!result.ok) {
-        res.status(400).json({ error: String(result.error || result.output || 'Git commit failed') });
+      const result = await callAgent(session, 'git_commit_branch', { message: message.trim(), paths, expectedBranch });
+      if (result.error === 'Unknown method: git_commit_branch') {
+        res.status(400).json({ error: 'Update cluster_agent.py on the server and reconnect before committing.' });
         return;
       }
-      await refreshSshState(session);
-      broadcastState(session);
-      res.json({ ok: Boolean(result.ok), output: result.output, state: session.state });
+      if (result.branchChanged === true) throw new CommitBranchChanged();
+      if (result.interrupted === true) throw new CommitInterrupted();
+      if (result.ok !== true) {
+        const error = result.reason === 'other_staged_files' ? 'Other files are already staged. Review them before committing.'
+          : result.reason === 'selection_changed' ? 'The selected changes could not be found. Refresh and review the file list.'
+            : commitFailed;
+        res.status(400).json({ error });
+        return;
+      }
+      res.json(await finishGitSuccess(session, 'Commit'));
       return;
     }
 
     const rootDir = session.state.connection.worktreePath;
-    const output = await commitReviewedPaths(rootDir, message.trim(), paths);
-    appendActivityLocal(session, session.state.connection.user, 'committed on', session.state.currentBranch, 'code');
-    await refreshLocalState(session);
-    broadcastState(session);
-    res.json({ ok: true, output, state: session.state });
+    const release = lockWorkspaceGitWrite(rootDir);
+    if (!release) {
+      res.status(409).json({ error: 'A workspace write is in progress. Try again.' });
+      return;
+    }
+    try {
+      await commitReviewedPaths(rootDir, message.trim(), paths, expectedBranch);
+    } finally {
+      release();
+    }
+    res.json(await finishGitSuccess(session, 'Commit', { action: 'committed on', branch: expectedBranch }));
   } catch (err: unknown) {
-    res.status(400).json({ error: err instanceof Error ? err.message : 'Commit failed' });
+    if (err instanceof CommitBranchChanged) {
+      await refreshGitWorkspace(session);
+      res.status(409).json({ error: commitBranchChanged, state: session.state });
+      return;
+    }
+    if (err instanceof CommitInterrupted) {
+      await refreshGitWorkspace(session);
+      res.status(504).json({ error: commitUnconfirmed, state: session.state });
+      return;
+    }
+    if (session.mode === 'ssh') {
+      res.status(500).json({ error: commitUnconfirmed });
+      return;
+    }
+    res.status(400).json({ error: err instanceof CommitError ? err.message : commitFailed });
   }
 });
 
@@ -2043,7 +2200,7 @@ post('/api/cluster/git/branch', requireAuth, async (req, res) => {
     } else {
       const rootDir = session.state.connection.worktreePath;
       const args = create ? ['checkout', '-b', cleanBranch] : ['checkout', cleanBranch];
-      const r = await runExec('git', args, rootDir);
+      const r = await runLocalBranchChange(rootDir, args);
       if (!r.ok) {
         res.status(400).json({ error: r.stderr || r.stdout || 'Branch switch failed' });
         return;
@@ -2061,52 +2218,97 @@ post('/api/cluster/git/branch', requireAuth, async (req, res) => {
 post('/api/cluster/git/pull', requireAuth, async (req, res) => {
   const session = getCtx(req);
   try {
-    if (session.mode === 'ssh') {
-      const result = await callAgent(session, 'git_pull');
-      await refreshSshState(session);
-      broadcastState(session);
-      res.json({ ok: Boolean(result.ok), output: result.output, state: session.state });
+    const result = session.mode === 'ssh'
+      ? await callAgent(session, 'git_pull')
+      : await runLocalBranchChange(session.state.connection.worktreePath, ['pull', '--rebase']);
+    if ('busy' in result && result.busy === true) {
+      res.status(409).json({ error: 'A workspace write is in progress. Try again.' });
       return;
     }
+    if (result.ok !== true) {
+      // A rebase can update the worktree and index before it stops on a conflict.
+      const refreshed = await refreshGitWorkspace(session);
+      const hasConflicts = refreshed && session.state.conflictPaths.length > 0;
+      const interrupted = 'interrupted' in result && result.interrupted === true;
+      const error = interrupted ? pullUnconfirmed : hasConflicts
+        ? 'Pull paused because of Git conflicts. Review the conflicted files before continuing.' : pullFailed;
+      res.status(interrupted ? 504 : 400).json({ error, state: session.state });
+      return;
+    }
+    const activity = session.mode === 'local' ? { action: 'pulled', branch: session.state.currentBranch } : undefined;
+    res.json(await finishGitSuccess(session, 'Pull', activity));
+  } catch {
+    await refreshGitWorkspace(session);
+    res.status(500).json({ error: pullUnconfirmed, state: session.state });
+  }
+});
 
-    const rootDir = session.state.connection.worktreePath;
-    const r = await runExec('git', ['pull', '--rebase'], rootDir);
-    if (!r.ok) {
-      res.status(400).json({ error: r.stderr || r.stdout || 'Git pull failed (no remote configured?)' });
+post('/api/cluster/git/push-target', requireAuth, async (req, res) => {
+  const session = getCtx(req);
+  try {
+    if (session.mode === 'ssh') {
+      const result = await callAgent(session, 'git_push_target');
+      if (result.error === 'Unknown method: git_push_target') {
+        throw new PushTargetError('Update cluster_agent.py on the server and reconnect before pushing.');
+      }
+      if (!result.target) throw new Error('Push target unavailable');
+      res.json({ ok: true, target: result.target });
       return;
     }
-    appendActivityLocal(session, session.state.connection.user, 'pulled', session.state.currentBranch, 'code');
-    await refreshLocalState(session);
-    broadcastState(session);
-    res.json({ ok: true, output: r.stdout, state: session.state });
-  } catch (err: unknown) {
-    res.status(500).json({ error: err instanceof Error ? err.message : 'Git pull failed' });
+    res.json({ ok: true, target: await localPushTarget(session.state.connection.worktreePath) });
+  } catch (error) {
+    res.status(400).json({ error: error instanceof PushTargetError ? error.message : 'Could not find a push destination. Check the connection and the branch’s upstream in Git.' });
   }
 });
 
 post('/api/cluster/git/push', requireAuth, async (req, res) => {
   const session = getCtx(req);
+  const target = req.body?.target;
+  if (!target || typeof target.source !== 'string' || typeof target.remote !== 'string' ||
+      typeof target.destination !== 'string' || typeof target.endpointId !== 'string') {
+    res.status(400).json({ error: 'Confirm a push destination first.' });
+    return;
+  }
   try {
     if (session.mode === 'ssh') {
-      const result = await callAgent(session, 'git_push');
-      await refreshSshState(session);
-      broadcastState(session);
-      res.json({ ok: Boolean(result.ok), output: result.output, state: session.state });
+      const result = await callAgent(session, 'git_push_branch', { target });
+      if (result.error === 'Unknown method: git_push_branch') {
+        res.status(400).json({ error: 'Update cluster_agent.py on the server and reconnect before pushing.' });
+        return;
+      }
+      if (result.destinationChanged) {
+        res.status(409).json({ error: pushDestinationChanged });
+        return;
+      }
+      if (result.ok === true) {
+        res.json(await finishGitSuccess(session, 'Push'));
+      } else {
+        await refreshGitWorkspace(session);
+        res.json({ ok: false, error: result.interrupted ? pushUnconfirmed : pushFailed, state: session.state });
+      }
       return;
     }
 
     const rootDir = session.state.connection.worktreePath;
-    const r = await runExec('git', ['push'], rootDir);
-    if (!r.ok) {
-      res.status(400).json({ error: r.stderr || r.stdout || 'Git push failed (no upstream remote configured?)' });
+    const confirmed = await localPushTarget(rootDir);
+    if (target.source !== confirmed.source || target.remote !== confirmed.remote ||
+        target.destination !== confirmed.destination || target.endpointId !== confirmed.endpointId) {
+      res.status(409).json({ error: pushDestinationChanged });
       return;
     }
-    appendActivityLocal(session, session.state.connection.user, 'pushed', session.state.currentBranch, 'code');
-    await refreshLocalState(session);
-    broadcastState(session);
-    res.json({ ok: true, output: r.stdout, state: session.state });
+    const r = await runExec('git', [
+      'push', '--no-mirror', '--no-follow-tags', '--recurse-submodules=no', '--',
+      confirmed.remote, confirmed.source + ':' + confirmed.destination,
+    ], rootDir);
+    if (!r.ok) {
+      res.status(r.interrupted ? 504 : 400).json({ error: r.interrupted ? pushUnconfirmed : pushFailed });
+      return;
+    }
+    const activity = { action: 'pushed', branch: confirmed.source.slice('refs/heads/'.length) };
+    res.json(await finishGitSuccess(session, 'Push', activity));
   } catch (err: unknown) {
-    res.status(500).json({ error: err instanceof Error ? err.message : 'Git push failed' });
+    const message = err instanceof PushTargetError ? err.message : session.mode === 'ssh' ? pushUnconfirmed : pushFailed;
+    res.status(err instanceof PushTargetError ? 400 : 500).json({ error: message });
   }
 });
 
