@@ -8,7 +8,7 @@ import test, { type TestContext } from 'node:test';
 import { setTimeout as delay } from 'node:timers/promises';
 import { enforceLocalSnapshotBudget, prepareLocalSnapshot } from '../localSnapshot.ts';
 import { CLUSTER_AGENT_PY } from '../src/data/agentScript.ts';
-import type { ClusterState, ExperimentRun, SlurmJob } from '../src/types/cluster.ts';
+import type { ClusterState, ExperimentRun, GitPushTarget, SlurmJob } from '../src/types/cluster.ts';
 
 const origin = 'http://127.0.0.1:3000';
 
@@ -192,10 +192,224 @@ test('Local Folder runs a tracked Python job even if Slurm commands are installe
   assert.equal(state.runs.find((run) => run.jobId === job.id)?.status, 'FINISHED');
 });
 
+test('Local Folder commits a message, rebases a pull, pushes, and reports pull conflicts', { timeout: 15000 }, async (t) => {
+  const { workspace } = await startServer(t);
+  const base = path.dirname(workspace);
+  const remote = path.join(base, 'remote.git');
+  const peer = path.join(base, 'peer');
+  const git = (cwd: string, ...args: string[]) => execFileSync('git', args, { cwd, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] });
+  const identity = (cwd: string) => {
+    git(cwd, 'config', 'user.name', 'GridHelm Test');
+    git(cwd, 'config', 'user.email', 'gridhelm@example.test');
+  };
+  git(base, 'init', '--bare', '-b', 'main', remote);
+  git(workspace, 'init', '-b', 'main');
+  identity(workspace);
+  await fs.writeFile(path.join(workspace, 'shared.txt'), 'base\n');
+  git(workspace, 'add', 'shared.txt');
+  git(workspace, 'commit', '-m', 'Initial fixture');
+  git(workspace, 'remote', 'add', 'origin', remote);
+  git(workspace, 'push', '-u', 'origin', 'main');
+  git(base, 'clone', remote, peer);
+  identity(peer);
+
+  const token = await login(workspace);
+  await fs.writeFile(path.join(workspace, 'notes.txt'), 'reviewed\n');
+  await fs.writeFile(path.join(workspace, 'unselected.txt'), 'unselected\n');
+  const message = 'Update notes | keep separator\n\nLonger commit body';
+  const commitRequest = { message, paths: ['notes.txt'], expectedBranch: 'main' };
+  const postCommit = (body: typeof commitRequest) => fetch(origin + '/api/cluster/git/commit', {
+    method: 'POST', headers: { Authorization: 'Bearer ' + token, 'Content-Type': 'application/json' },
+    body: JSON.stringify(body),
+  });
+  git(workspace, 'switch', '-c', 'different-branch');
+  const before = git(workspace, 'rev-parse', 'HEAD');
+  const wrongBranch = await postCommit(commitRequest);
+  assert.equal(wrongBranch.status, 409);
+  assert.equal(git(workspace, 'rev-parse', 'HEAD'), before);
+  assert.equal(git(workspace, 'diff', '--cached', '--name-only'), '');
+  git(workspace, 'switch', 'main');
+  git(workspace, 'config', 'user.name', '');
+  const failed = await postCommit(commitRequest);
+  assert.equal(failed.status, 400);
+  const commitError = (await failed.json()).error;
+  assert.match(commitError, /commit failed.*terminal/i);
+  assert.ok(!commitError.includes('Longer commit body'));
+  identity(workspace);
+  const activityLog = path.join(workspace, '.hub', 'activity.jsonl');
+  await fs.mkdir(activityLog);
+  const commit = await request<{ state: ClusterState; warning?: string }>('/api/cluster/git/commit', token, commitRequest);
+  assert.match(commit.warning ?? '', /commit succeeded.*activity/i);
+  assert.equal(git(workspace, 'log', '-1', '--format=%B').trimEnd(), message);
+  assert.equal(git(workspace, 'diff-tree', '--no-commit-id', '--name-only', '-r', 'HEAD').trim(), 'notes.txt');
+  assert.equal(commit.state.commits[0]?.message, 'Update notes | keep separator');
+
+  await fs.writeFile(path.join(peer, 'shared.txt'), 'upstream update\n');
+  git(peer, 'commit', '-am', 'Peer update');
+  git(peer, 'push');
+  const runsDirectory = path.join(workspace, '.hub', 'runs');
+  await fs.writeFile(runsDirectory, '', { flag: 'wx' });
+  const pulled = await request<{ warning?: string }>('/api/cluster/git/pull', token, {});
+  assert.match(pulled.warning ?? '', /pull succeeded.*activity.*refresh/i);
+  await fs.unlink(runsDirectory);
+  await fs.rmdir(activityLog);
+  assert.equal(await fs.readFile(path.join(workspace, 'shared.txt'), 'utf8'), 'upstream update\n');
+  assert.equal(git(workspace, 'log', '-1', '--format=%B').trimEnd(), message);
+  git(workspace, 'branch', 'other');
+  git(workspace, 'push', 'origin', 'other');
+  const otherBefore = git(remote, 'rev-parse', 'other');
+  git(workspace, 'switch', 'other');
+  const revision = Math.round((await fs.stat(path.join(workspace, 'shared.txt'))).mtimeMs);
+  const wrongBranchSave = await fetch(origin + '/api/cluster/files/save', {
+    method: 'POST', headers: { Authorization: 'Bearer ' + token, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ path: 'shared.txt', content: 'must not be written\n', expectedMtimeMs: revision, sync: true, expectedBranch: 'main' }),
+  });
+  assert.equal(wrongBranchSave.status, 409);
+  assert.equal(await fs.readFile(path.join(workspace, 'shared.txt'), 'utf8'), 'upstream update\n');
+  for (const force of [false, true]) {
+    const saved = await fetch(origin + '/api/cluster/files/save', {
+      method: 'POST', headers: { Authorization: 'Bearer ' + token, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ path: 'shared.txt', content: 'must not be written\n', expectedMtimeMs: revision, force, expectedBranch: 'main' }),
+    });
+    assert.equal(saved.status, 409);
+    assert.equal(await fs.readFile(path.join(workspace, 'shared.txt'), 'utf8'), 'upstream update\n');
+  }
+  git(workspace, 'commit', '--allow-empty', '-m', 'Do not publish this branch');
+  git(workspace, 'switch', 'main');
+  git(workspace, 'config', 'push.default', 'matching');
+  git(workspace, 'config', 'push.followTags', 'true');
+  git(workspace, 'tag', '-a', 'local-only-tag', '-m', 'Do not publish this tag');
+  const { target } = await request<{ target: GitPushTarget }>('/api/cluster/git/push-target', token, {});
+  const refused = await fetch(origin + '/api/cluster/git/push', {
+    method: 'POST', headers: { Authorization: 'Bearer ' + token, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ target: { ...target, destination: 'refs/heads/other' } }),
+  });
+  assert.equal(refused.status, 409);
+  git(workspace, 'config', 'remote.origin.pushurl', path.join(base, 'different-remote.git'));
+  const retargeted = await fetch(origin + '/api/cluster/git/push', {
+    method: 'POST', headers: { Authorization: 'Bearer ' + token, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ target }),
+  });
+  assert.equal(retargeted.status, 409);
+  git(workspace, 'config', '--add', 'remote.origin.pushurl', remote);
+  const multiTarget = await fetch(origin + '/api/cluster/git/push-target', {
+    method: 'POST', headers: { Authorization: 'Bearer ' + token, 'Content-Type': 'application/json' }, body: '{}',
+  });
+  assert.equal(multiTarget.status, 400);
+  git(workspace, 'config', '--unset-all', 'remote.origin.pushurl');
+  await fs.mkdir(activityLog);
+  const pushed = await request<{ warning?: string }>('/api/cluster/git/push', token, { target });
+  assert.match(pushed.warning ?? '', /push succeeded.*activity/i);
+  await fs.rmdir(activityLog);
+  assert.equal(git(remote, 'rev-parse', 'main'), git(workspace, 'rev-parse', 'HEAD'));
+  assert.equal(git(remote, 'rev-parse', 'other'), otherBefore);
+  assert.equal(git(remote, 'tag').trim(), '');
+
+  const missingRemote = path.join(base, 'missing-private-remote.git');
+  git(workspace, 'config', 'remote.origin.pushurl', missingRemote);
+  const missingTarget = await request<{ target: GitPushTarget }>('/api/cluster/git/push-target', token, {});
+  const failedPush = await fetch(origin + '/api/cluster/git/push', {
+    method: 'POST', headers: { Authorization: 'Bearer ' + token, 'Content-Type': 'application/json' },
+    body: JSON.stringify(missingTarget),
+  });
+  assert.equal(failedPush.status, 400);
+  const failureText = await failedPush.text();
+  assert.ok(!failureText.includes(missingRemote), 'Push response exposed the remote path');
+  assert.match(JSON.parse(failureText).error, /push.*terminal/i);
+  git(workspace, 'config', '--unset-all', 'remote.origin.pushurl');
+
+  const agent = (method: string, params = {}) => JSON.parse(execFileSync(process.platform === 'win32' ? 'python' : 'python3', ['-c', CLUSTER_AGENT_PY], {
+    env: { ...process.env, GRIDHELM_WORKSPACE: workspace },
+    encoding: 'utf8',
+    input: JSON.stringify({ id: 1, method, params }) + '\n',
+  })).result;
+  assert.equal(agent('git_overview').commits[0].message, 'Update notes | keep separator');
+  git(workspace, 'commit', '--allow-empty', '-m', 'Agent push check');
+  assert.deepEqual(agent('git_push_target').target, target);
+  assert.equal(agent('git_push').error, 'Unknown method: git_push');
+  assert.equal(agent('git_push_branch', { target: { ...target, destination: 'refs/heads/other' } }).ok, false);
+  assert.equal(agent('git_push_branch', { target }).ok, true);
+  git(workspace, 'config', 'remote.origin.pushurl', missingRemote);
+  const agentFailure = agent('git_push_branch', { target: missingTarget.target });
+  assert.equal(agentFailure.ok, false);
+  assert.ok(!JSON.stringify(agentFailure).includes(missingRemote), 'Agent response exposed the remote path');
+  git(workspace, 'config', '--unset-all', 'remote.origin.pushurl');
+
+  git(workspace, 'remote', 'set-url', 'origin', missingRemote);
+  const failedPull = await fetch(origin + '/api/cluster/git/pull', {
+    method: 'POST', headers: { Authorization: 'Bearer ' + token, 'Content-Type': 'application/json' }, body: '{}',
+  });
+  assert.equal(failedPull.status, 400);
+  const pullFailureText = await failedPull.text();
+  assert.ok(!pullFailureText.includes(missingRemote), 'Pull response exposed the remote path');
+  assert.match(JSON.parse(pullFailureText).error, /pull.*terminal/i);
+  const agentPullFailure = agent('git_pull');
+  assert.equal(agentPullFailure.ok, false);
+  assert.ok(!JSON.stringify(agentPullFailure).includes(missingRemote), 'Agent pull exposed the remote path');
+  git(workspace, 'remote', 'set-url', 'origin', remote);
+  assert.equal(git(remote, 'rev-parse', 'main'), git(workspace, 'rev-parse', 'HEAD'));
+  assert.equal(git(remote, 'rev-parse', 'other'), otherBefore);
+  assert.equal(git(remote, 'tag').trim(), '');
+
+  git(peer, 'pull', '--ff-only');
+  await fs.writeFile(path.join(peer, 'shared.txt'), 'peer version\n');
+  git(peer, 'commit', '-am', 'Peer conflict');
+  git(peer, 'push');
+  await fs.writeFile(path.join(workspace, 'shared.txt'), 'local version\n');
+  await request('/api/cluster/git/commit', token, { message: 'Local conflict', paths: ['shared.txt'], expectedBranch: 'main' });
+  const pull = await fetch(origin + '/api/cluster/git/pull', {
+    method: 'POST', headers: { Authorization: 'Bearer ' + token, 'Content-Type': 'application/json' }, body: '{}',
+  });
+  assert.equal(pull.status, 400);
+  const { state: conflict, error: conflictMessage } = await pull.json() as { state: ClusterState; error: string };
+  assert.match(conflictMessage, /pull.*conflict/i);
+  assert.deepEqual(conflict.conflictPaths, ['shared.txt']);
+  assert.equal(conflict.activeFile?.rebaseConflict, true);
+  assert.equal(conflict.activeFile?.content, 'peer version\n');
+  assert.equal(conflict.activeFile?.incomingContent, 'local version\n');
+  assert.equal(agent('read_file', { path: 'shared.txt' }).rebaseConflict, true);
+  await request('/api/cluster/files/resolve', token, { path: 'shared.txt', resolution: 'incoming' });
+  assert.equal(git(workspace, 'show', ':shared.txt'), 'local version\n');
+});
+
+test('the editor and agent use the actual branch before the first commit', { timeout: 15000 }, async (t) => {
+  const { workspace } = await startServer(t);
+  execFileSync('git', ['init', '-b', 'dev'], { cwd: workspace });
+  await fs.writeFile(path.join(workspace, 'draft.txt'), 'original\n');
+  const agent = (method: string, params = {}) => JSON.parse(execFileSync(process.platform === 'win32' ? 'python' : 'python3', ['-c', CLUSTER_AGENT_PY], {
+    env: { ...process.env, GRIDHELM_WORKSPACE: workspace }, encoding: 'utf8',
+    input: JSON.stringify({ id: 1, method, params }) + '\n',
+  })).result;
+  const token = await login(workspace);
+  const { state } = await request<{ state: ClusterState }>('/api/cluster/files/open', token, { path: 'draft.txt' });
+  assert.equal(state.currentBranch, 'dev');
+  const overview = agent('git_overview');
+  assert.equal(overview.currentBranch, 'dev');
+  assert.ok(overview.branches.includes('dev'));
+  await request('/api/cluster/files/save', token, {
+    path: 'draft.txt', content: 'edited\n', expectedBranch: state.currentBranch,
+    expectedMtimeMs: state.activeFile?.modifiedAtMs,
+  });
+  assert.equal(await fs.readFile(path.join(workspace, 'draft.txt'), 'utf8'), 'edited\n');
+  const remoteFile = agent('read_file', { path: 'draft.txt' });
+  const remoteSave = agent('write_branch_file', {
+    path: 'draft.txt', content: 'edited over SSH\n', expectedBranch: overview.currentBranch,
+    expectedMtimeMs: remoteFile.mtimeMs,
+  });
+  assert.equal(remoteSave.ok, true);
+  assert.equal(await fs.readFile(path.join(workspace, 'draft.txt'), 'utf8'), 'edited over SSH\n');
+});
+
 test('a local Python startup failure leaves the server and failure record available', { timeout: 15000 }, async (t) => {
   const { workspace } = await startServer(t, { restrictPath: true });
-  await fs.writeFile(path.join(workspace, 'train.py'), 'print("training")\n');
+  const file = path.join(workspace, 'train.py');
+  await fs.writeFile(file, 'print("training")\n');
   const token = await login(workspace);
+  const saved = await request<{ ok: boolean }>('/api/cluster/files/save', token, {
+    path: 'train.py', content: 'print("updated")\n', expectedBranch: 'main',
+    expectedMtimeMs: Math.round((await fs.stat(file)).mtimeMs),
+  });
+  assert.equal(saved.ok, true);
   const job = await submit(token);
   assert.equal((await waitForJob(token, job.id)).state, 'FAILED');
   const state = await request<ClusterState>('/api/cluster/state', token);
@@ -421,7 +635,7 @@ test('saving a stale edit rejects deleted files and bounds large conflict respon
   const save = await fetch(origin + '/api/cluster/files/save', {
     method: 'POST',
     headers: { Authorization: 'Bearer ' + token, 'Content-Type': 'application/json' },
-    body: JSON.stringify({ path: 'train.py', content: 'print("after")\n', expectedMtimeMs }),
+    body: JSON.stringify({ path: 'train.py', content: 'print("after")\n', expectedMtimeMs, expectedBranch: 'main' }),
   });
   assert.equal(save.status, 409);
   assert.equal((await save.json()).conflict, true);
@@ -432,7 +646,7 @@ test('saving a stale edit rejects deleted files and bounds large conflict respon
   const conflict = await fetch(origin + '/api/cluster/files/save', {
     method: 'POST',
     headers: { Authorization: 'Bearer ' + token, 'Content-Type': 'application/json' },
-    body: JSON.stringify({ path: 'train.py', content: 'print("after")\n', expectedMtimeMs }),
+    body: JSON.stringify({ path: 'train.py', content: 'print("after")\n', expectedMtimeMs, expectedBranch: 'main' }),
   });
   assert.equal(conflict.status, 409);
   const result = await conflict.json();

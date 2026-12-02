@@ -65,8 +65,8 @@ test('resubmission preserves the returned job ID and warning', async () => {
   assert.equal(result.warning, 'History has not caught up');
 });
 
-test('changed files start unselected in the commit controls', () => {
-  const state: ClusterState = {
+function codeState(): ClusterState {
+  return {
     connection: {
       mode: 'local', user: 'tester', host: 'localhost', worktreePath: '/repo', sshConnected: false,
       agentPid: 0, agentRamMb: 0, mlflowTunnelOpen: false, mlflowLocalUrl: '', slurmAvailable: false,
@@ -89,9 +89,12 @@ test('changed files start unselected in the commit controls', () => {
     team: [],
     activities: [],
   };
+}
+
+function renderCode(state: ClusterState) {
   const noop = () => {};
   const asyncNoop = async () => {};
-  const markup = renderToStaticMarkup(createElement(CodePanel, {
+  return renderToStaticMarkup(createElement(CodePanel, {
     state, currentDir: '.', inspectedSnapshotId: null,
     drafts: new Map(), setDrafts: noop,
     onClearInspectedSnapshot: noop, onOpenFolder: asyncNoop, onSelectFile: asyncNoop,
@@ -99,10 +102,27 @@ test('changed files start unselected in the commit controls', () => {
     onResolveConflict: asyncNoop, onSwitchBranch: asyncNoop, onSwitchMode: asyncNoop,
     onCommit: async () => false, onPullIncoming: asyncNoop, onPush: asyncNoop, onCopyShareLink: noop,
   }));
+}
 
+test('changed files start unselected in the commit controls', () => {
+  const markup = renderCode(codeState());
   const checkboxes = markup.match(/<input\b[^>]*\btype="checkbox"[^>]*>/g);
   assert.equal(checkboxes?.length, 2);
   assert.ok(checkboxes?.every((checkbox) => !/\bchecked\b/.test(checkbox)));
   assert.match(markup, /Commit files \(0\)/);
   assert.match(markup, /<button\b[^>]*\btype="submit"[^>]*\bdisabled\b/);
+});
+
+test('a conflict with one side missing directs the editor user to Git', () => {
+  const state = codeState();
+  state.conflictPaths = ['sample.py'];
+  state.activeFile = {
+    path: 'sample.py', name: 'sample.py', language: 'python',
+    content: 'edited content', headContent: 'base content', lastModified: '', modifiedBy: 'demo',
+    modifiedAtMs: 1, sizeBytes: 14, hasConflict: false,
+  };
+  const markup = renderCode(state);
+  assert.match(markup, /GridHelm cannot resolve this conflict\./);
+  assert.match(markup, /<code>git status<\/code>/);
+  assert.match(markup, /<textarea[^>]*readonly/i);
 });

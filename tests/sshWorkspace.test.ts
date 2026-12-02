@@ -66,16 +66,20 @@ test('agent sync copies source line endings and still checks the destination rev
   const file = path.join(root, 'text.txt');
   fs.writeFileSync(file, 'original\r\n');
   const input = [
-    { id: 1, method: 'sync_file', params: { path: 'text.txt', content: 'first\nsecond\r\n' } },
-    { id: 2, method: 'sync_file', params: { path: 'text.txt', content: 'stale\n', expectedMtimeMs: 1 } },
+    { id: 1, method: 'sync_branch_file', params: { path: 'text.txt', content: 'first\nsecond\r\n', expectedBranch: 'main' } },
+    { id: 2, method: 'sync_branch_file', params: { path: 'text.txt', content: 'stale\n', expectedMtimeMs: 1, expectedBranch: 'main' } },
+    { id: 3, method: 'sync_branch_file', params: { path: 'text.txt', content: 'wrong branch\n', expectedBranch: 'other' } },
+    { id: 4, method: 'write_branch_file', params: { path: 'text.txt', content: 'force on wrong branch\n', expectedBranch: 'other' } },
   ].map((request) => JSON.stringify(request)).join('\n') + '\n';
   const agent = spawnSync(process.platform === 'win32' ? 'python' : 'python3', ['-c', CLUSTER_AGENT_PY], {
     env: { ...process.env, GRIDHELM_WORKSPACE: root }, input, encoding: 'utf8',
   });
   assert.equal(agent.status, 0, agent.stderr);
-  const [saved, rejected] = agent.stdout.trim().split('\n').map((line) => JSON.parse(line).result);
+  const [saved, rejected, wrongBranch, wrongDraftBranch] = agent.stdout.trim().split('\n').map((line) => JSON.parse(line).result);
   assert.equal(saved?.ok, true);
   assert.equal(rejected?.conflict, true);
+  assert.equal(wrongBranch?.syncPaused, true);
+  assert.equal(wrongDraftBranch?.branchChanged, true);
   assert.equal(fs.readFileSync(file, 'utf8'), 'first\nsecond\r\n');
 });
 
