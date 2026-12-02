@@ -5,6 +5,15 @@ machine and use trusted workspaces and scripts. Local jobs and Git hooks run
 with your local account's permissions. Cluster jobs and file operations use
 your SSH account's permissions.
 
+Open the private link printed when GridHelm starts. It authorizes sign-in for
+that launch. Keep the link and terminal output private. The SSH workspace
+and MLflow connections require a verified destination host key. Jump hosts
+use their own OpenSSH configuration.
+
+MLflow is forwarded to a separate local port. Any local account that knows
+that address can reach the forwarded service while the tunnel is open. Use
+MLflow's own authentication for sensitive data on a shared machine.
+
 ## Shared cluster workspaces
 
 Use a trusted project group and configure inherited group access for shared
