@@ -1,120 +1,92 @@
 # GridHelm
 
-GridHelm is a browser workspace for local Git repositories and Slurm clusters.
-Use it to edit files, manage Git branches, submit and monitor jobs, and track
-experiment runs.
+GridHelm is a local browser workspace for editing project files, submitting
+jobs, and tracking experiment results. Use it with a local folder or over SSH
+with a Slurm cluster.
 
-## Start GridHelm on your Mac
+## Start GridHelm
 
-1. Install Bun and Node.js 22.12 or newer. If you have Homebrew, run:
+Install [Bun](https://bun.com/docs/installation) and
+[Node.js](https://nodejs.org/en/download) 22.12 or newer. Open a terminal in the
+GridHelm folder and run:
 
-   ```sh
-   brew install oven-sh/bun/bun
-   brew install node
-   ```
+```sh
+bun install --frozen-lockfile
+bun run dev
+```
 
-   You can also use the [Bun installer](https://bun.com/docs/installation) and
-   the [Node.js installer](https://nodejs.org/en/download).
+Leave the terminal open and use the full private link it prints. Use the new
+link each time you restart GridHelm.
 
-2. Open Terminal in the GridHelm folder and run:
+For a project on your computer, choose **Local Folder** and enter its full
+path. Install Git to use Git features and Python 3 to run jobs locally.
 
-   ```sh
-   bun install --frozen-lockfile
-   bun run dev
-   ```
+## SSH setup
 
-3. Leave Terminal running and open the full GridHelm link it prints. The link
-   lets your browser sign in without a separate password. Use the new link
-   each time you restart GridHelm and keep it private.
+1. Connect to your VPN if needed. From your computer, run your usual
+   `ssh user@server.example` command with your real username and hostname.
+   Verify the server's host key with your administrator on first connection.
+   The server needs Python 3.8 or newer and Git for Git features.
+2. In GridHelm, choose **SSH Cluster** and download `cluster_agent.py` from the
+   setup panel. The agent gives GridHelm access to your project and Slurm
+   through your existing SSH account. Open a terminal in the download folder
+   and use the commands for the **server's** operating system.
 
-## Choose where your project lives
-
-- **On your Mac:** Pick **Local Folder**, enter a display name, and paste the
-  full path to your project folder. Use the root folder for Git. Local jobs
-  run directly with Python 3, and Git operations use your installed Git.
-- **On a server:** Pick **SSH Cluster** and follow the steps below. Slurm jobs
-  require a Linux Slurm cluster. Windows SSH supports file editing and Git.
-
-### SSH setup
-
-1. Connect to your VPN if your server requires it. Open a second terminal
-   **on your Mac**, replace the example SSH address with your usual one, and
-   download the agent from the running app:
+   Linux server:
 
    ```sh
-   target='user@server.example'
-   curl -fsS http://127.0.0.1:3000/api/cluster/agent.py -o ~/Downloads/cluster_agent.py
+   ssh user@server.example 'mkdir -p ~/bin'
+   scp cluster_agent.py user@server.example:bin/cluster_agent.py
    ```
 
-2. Use the commands for your server. It needs Python 3.8 or newer, and Git
-   must be on the server account's PATH if you want to use Git.
+   Here `~/bin` is a folder in your home directory on the server.
 
-   **Linux server**
+   Windows server:
 
    ```sh
-   ssh -o BatchMode=yes -o StrictHostKeyChecking=yes "$target" python3 --version
-   ssh "$target" 'mkdir -p ~/bin'
-   scp ~/Downloads/cluster_agent.py "${target}:bin/cluster_agent.py"
+   scp cluster_agent.py user@server.example:cluster_agent.py
    ```
 
-   **Windows server**
+   This copies the agent to your home directory on the Windows server.
+   For a custom port, use `ssh -p PORT` and `scp -P PORT`. For a jump host,
+   add `-J JUMP_HOST` to both commands.
+3. Enter the same **SSH Target**, port, and jump host in GridHelm. Set
+   **Worktree Path** to the full project folder on the server. Run `pwd` in
+   your server shell or `Get-Location` in PowerShell to find it. Click
+   **Connect**.
 
-   ```sh
-   ssh -o BatchMode=yes -o StrictHostKeyChecking=yes "$target" python --version
-   scp ~/Downloads/cluster_agent.py "${target}:cluster_agent.py"
-   ```
+Slurm jobs require a Linux Slurm cluster. Windows SSH workspaces support files
+and Git. Re-upload the agent after updating GridHelm.
 
-   The version check must work without a password or MFA prompt. If it
-   fails on a first connection, run `ssh "$target"` and verify the host-key
-   fingerprint with your server administrator before accepting it. If
-   you use a custom port, use `ssh -p` and `scp -P`. For a jump host,
-   use `-J` with both commands. Enter the same settings in GridHelm's
-   **Jump host / Port** section. Verify the jump host’s key too and keep
-   host-key checking enabled for that host in your SSH configuration.
+### SSH sign-in and MFA
 
-3. In GridHelm, enter the same address as **SSH Target** and the full project
-   folder on the server as **Worktree Path**. To find the path, SSH in, go to
-   your project folder, and run `pwd` on Linux, `cd` in Windows Command
-   Prompt, or `Get-Location` in PowerShell. Click **Connect**.
+GridHelm uses noninteractive SSH by default. Use a key or certificate your
+cluster accepts. On macOS or Linux, if your cluster
+permits connection reuse, create a private directory with
+`mkdir -p -m 700 ~/.ssh/gridhelm-sockets` and add this to your OpenSSH config:
 
-After updating GridHelm, download and upload the current agent again, then
-reconnect. The agent runs under your SSH account.
+```sshconfig
+Host server.example
+  ControlPath ~/.ssh/gridhelm-sockets/%C
+```
 
-GridHelm is a single-user app. Keep it on localhost and open trusted
-projects. See [Security](SECURITY.md) for the trust model.
+Run `ssh -a -x -M -N user@server.example` with the same port and jump host as
+GridHelm. Complete MFA and leave that terminal open. From a second terminal,
+start GridHelm with `GRIDHELM_SSH_REUSE_MASTER=1 bun run dev`.
 
-## Jobs and Git
+## Jobs and files
 
-GPU utilization comes from NVIDIA devices on the connected machine. It does not measure scheduler availability.
-
-GridHelm gives each Slurm submission a fresh working copy of its code snapshot.
-Reference datasets and environments with explicit paths because snapshots omit
-common large and private directories. Git snapshots also omit ignored untracked
-files. A snapshot can contain up to 10,000 files and 512 MiB. Retained
-snapshots have a 4 GiB and 100,000-file budget per local workspace or SSH
-owner. GridHelm rejects new snapshots when that budget is full.
-
-Job metadata and logs live under `.hub/` in the workspace. Shared projects
-need inherited group write and traverse permissions there. GridHelm checks
-those permissions before submitting to Slurm and keeps private run files
-owner-only. Completed-job history uses Slurm accounting (`sacct`).
-GridHelm matches attempts by their Slurm working directory. If the scheduler
-does not supply that field, GridHelm shows unconfirmed status as unknown.
-
-GridHelm can remove verified terminal working copies after 30 days, including
-logs and artifacts inside those copies. Save outputs you want to keep outside
-the working copy.
-
-For **Commit**, select the files you reviewed and enter a message. If you
-switch branches, review and select the files again. Let Commit finish before
-running Git in another terminal or session. **Pull** uses rebase.
-If GridHelm cannot resolve a conflict, run `git status` in a
-terminal and finish the operation there. **Push** asks for confirmation and
-updates only the current branch's tracked remote branch. Use the terminal
-for workflows with a separate push remote or multiple push URLs.
-
-Drafts can only be saved to their original branch. If you switch branches,
-select your local folder again to resume Local Sync.
+- Each GridHelm job runs from a snapshot of saved files. Use explicit paths for
+  datasets and environments. Snapshots omit common data and private folders.
+- Shared workspaces need group write and traverse permissions on `.hub/`.
+  Slurm logs are in the run directory under `.hub/runs/`. View individual
+  array task logs over SSH. Copy outputs you
+  want to keep. GridHelm may remove finished working copies after 30 days.
+- Local Sync uploads edits to existing text files. Choose the matching local
+  project and branch. Use your terminal for Git operations that need manual
+  conflict resolution. GridHelm's **Pull** uses rebase.
+- MLflow is optional. Run it locally against the workspace's `.mlflow` store
+  or use a cluster-approved service. Keep MLflow off login nodes.
 
 ## Development
 
@@ -124,11 +96,5 @@ bun run build
 bun run test
 ```
 
-The tests use Python 3 and a temporary workspace. See [Security](SECURITY.md)
+Tests use Git, Python 3, and temporary workspaces. See [Security](SECURITY.md)
 for the trust model and current limits.
-
-To verify Windows SSH end to end after uploading the current agent, set
-`GRIDHELM_TEST_WINDOWS_SSH` to the SSH target or config alias,
-`GRIDHELM_TEST_WINDOWS_WORKTREE` to a full Windows workspace path, and
-`GRIDHELM_TEST_WINDOWS_FILE` to a readable text file relative to it.
-Then run `bun run test`. The check uses your SSH keys and known hosts.
