@@ -5,7 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 import { parseSshWorkspace } from '../sshWorkspace.ts';
-import { CLUSTER_AGENT_PY } from '../src/data/agentScript.ts';
+import { CLUSTER_AGENT_PROTOCOL, CLUSTER_AGENT_PY } from '../src/data/agentScript.ts';
 
 test('Windows SSH passes a drive path with spaces and shell characters as data', (t) => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'gridhelm-ssh-'));
@@ -178,7 +178,7 @@ test('a Windows OpenSSH session can start the agent and read a workspace file', 
   assert.equal(remote.status, 0, remote.stderr);
   const [ping, listing, file] = remote.stdout.trim().split('\n').map((line) => JSON.parse(line));
   assert.equal(ping.result?.windowsWorkspace, true, ping.error);
-  assert.equal(ping.result?.protocolVersion, 3);
+  assert.equal(ping.result?.protocolVersion, CLUSTER_AGENT_PROTOCOL);
   assert.ok(Array.isArray(listing.result?.entries), listing.error);
   assert.equal(typeof file.result?.content, 'string', file.error);
 });

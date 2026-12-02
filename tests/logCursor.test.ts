@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import test from 'node:test';
-import { CLUSTER_AGENT_PY } from '../src/data/agentScript.ts';
+import { CLUSTER_AGENT_PROTOCOL, CLUSTER_AGENT_PY } from '../src/data/agentScript.ts';
 
 test('the cluster log cursor counts identical samples and waits for complete lines', () => {
   const script = [
@@ -9,6 +9,7 @@ test('the cluster log cursor counts identical samples and waits for complete lin
     'import tempfile',
     'with tempfile.TemporaryDirectory() as root:',
     '    WORKSPACE_ROOT = Path(root).resolve()',
+    `    assert handle_request({"method": "ping"})["protocolVersion"] == ${CLUSTER_AGENT_PROTOCOL}`,
     '    file = WORKSPACE_ROOT / "job.out"',
     '    file.write_bytes(b"loss=1\\nloss=")',
     '    first = read_job_log("job.out", None)',

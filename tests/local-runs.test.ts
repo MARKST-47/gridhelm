@@ -9,7 +9,7 @@ import test, { type TestContext } from 'node:test';
 import { setTimeout as delay } from 'node:timers/promises';
 import { enforceLocalSnapshotBudget, prepareLocalSnapshot } from '../localSnapshot.ts';
 import { isMlflowReady } from '../sshTunnel.ts';
-import { CLUSTER_AGENT_PY } from '../src/data/agentScript.ts';
+import { CLUSTER_AGENT_PROTOCOL, CLUSTER_AGENT_PY } from '../src/data/agentScript.ts';
 import type { ClusterState, ExperimentRun, GitPushTarget, SlurmJob } from '../src/types/cluster.ts';
 
 const origin = 'http://127.0.0.1:3000';
@@ -143,17 +143,25 @@ test('SSH uses hardened options and reconnect reports an unavailable agent', {
 const fs = require('node:fs');
 const path = require('node:path');
 const failed = () => fs.existsSync(path.join(__dirname, 'offline'));
+const outdated = () => fs.existsSync(path.join(__dirname, 'outdated'));
 fs.writeFileSync(path.join(__dirname, 'args'), JSON.stringify(process.argv.slice(2)));
 if (failed()) process.exit(1);
 require('node:readline').createInterface({ input: process.stdin }).on('line', (line) => {
   const { id } = JSON.parse(line);
-  console.log(JSON.stringify(failed() ? { id, error: 'Agent unavailable' } : { id, result: { protocolVersion: 3 } }));
+  console.log(JSON.stringify(failed() ? { id, error: 'Agent unavailable' } : { id, result: { protocolVersion: outdated() ? 3 : ${CLUSTER_AGENT_PROTOCOL} } }));
 });
 `, { mode: 0o700 });
   await startServer(t, { pathPrefix: tools });
-  const { token } = await request<{ token: string }>('/api/auth/login', undefined, {
-    mode: 'ssh', user: 'test', host: 'server.example', workspacePath: '~/workspace',
+  const credentials = { mode: 'ssh', user: 'test', host: 'server.example', workspacePath: '~/workspace' };
+  await fs.writeFile(path.join(tools, 'outdated'), '');
+  const rejected = await fetch(origin + '/api/auth/login', {
+    method: 'POST', headers: { 'X-GridHelm-Launch-Key': launchKey, 'Content-Type': 'application/json' },
+    body: JSON.stringify(credentials),
   });
+  assert.equal(rejected.status, 502);
+  assert.match((await rejected.json()).error, /install the current GridHelm agent/);
+  await fs.unlink(path.join(tools, 'outdated'));
+  const { token } = await request<{ token: string }>('/api/auth/login', undefined, credentials);
   const args: string[] = JSON.parse(await fs.readFile(path.join(tools, 'args'), 'utf8'));
   for (const option of ['StrictHostKeyChecking=yes', 'ForwardAgent=no', 'ClearAllForwardings=yes', '-x']) {
     assert.ok(args.includes(option), option);
