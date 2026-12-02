@@ -84,6 +84,8 @@ export interface SlurmJob {
   timeLimit: string;
   state: JobState;
   node: string;
+  resourceLabels?: string[];
+  arrayJob?: boolean;
   runtime: string;
   runtimeSeconds: number;
   estimatedStart: string;
