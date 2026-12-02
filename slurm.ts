@@ -38,7 +38,8 @@ export function makeSlurmScript(job: ReturnType<typeof parseJobRequest>, snapsho
     '',
     'set -e',
     snapshotId ? "export GRIDHELM_SNAPSHOT='" + snapshotId + "'" : ': "${GRIDHELM_SNAPSHOT:?Snapshot ID is assigned on submission}"',
-    'export MLFLOW_TRACKING_URI="file://${GRIDHELM_WORKSPACE:?Workspace is assigned on submission}/.mlflow"',
+    'export MLFLOW_TRACKING_URI="${MLFLOW_TRACKING_URI:-${GRIDHELM_WORKSPACE:?Workspace is assigned on submission}/.mlflow}"',
+    'export MLFLOW_ALLOW_FILE_STORE="${MLFLOW_ALLOW_FILE_STORE:-true}"',
     'cd -- "${GRIDHELM_RUN_DIRECTORY:?Run directory is assigned on submission}"',
     "exec " + runner + " -- '" + job.script + "'",
   ].join('\n') + '\n';

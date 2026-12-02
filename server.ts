@@ -6,12 +6,13 @@ import fs from 'fs';
 import crypto from 'crypto';
 import { execFile, spawn, type ChildProcess, type ChildProcessWithoutNullStreams } from 'child_process';
 import { promisify } from 'util';
+import { pathToFileURL } from 'node:url';
 import dotenv from 'dotenv';
 import { isLocalRequest, resolveWorkspacePath, validateWorkspacePath } from './workspaceSecurity.ts';
 import { CommitBranchChanged, CommitError, CommitInterrupted, commitReviewedPaths, isProtectedGitPath, readGitChanges } from './gitWorkspace.ts';
 import { copyLocalSnapshot, enforceLocalSnapshotBudget, localGitSnapshotCandidates, prepareLocalSnapshot, removeLocalCopy } from './localSnapshot.ts';
 import { makeSlurmScript, parseJobRequest } from './slurm.ts';
-import { matchesSlurmAction, observeSlurmQueue, reconcileSlurmState, sameSlurmRecord, schedulerState } from './slurmStatus.ts';
+import { matchesSlurmAction, observeSlurmQueue, reconcileSlurmState, sameSlurmRecord, schedulerState, slurmResourceLabels } from './slurmStatus.ts';
 import { CLUSTER_AGENT_PY } from './src/data/agentScript.ts';
 import { parseSshWorkspace } from './sshWorkspace.ts';
 import { isMlflowReady, startMlflowTunnel } from './sshTunnel.ts';
@@ -126,6 +127,7 @@ interface ClusterJobRecord {
   slurmScript?: string;
   shared?: boolean;
   executionVersion?: number;
+  arrayJob?: boolean;
   recordKey?: string;
   notes?: FileNote[];
   isBest?: boolean;
@@ -146,8 +148,10 @@ interface SessionContext {
   currentDir: string;
   selectedFilePath: string | null;
   sseClients: Set<express.Response>;
+  visibleSseClients: Set<express.Response>;
   sshProcess: ChildProcessWithoutNullStreams | null;
   mlflowTunnel: ReturnType<typeof startMlflowTunnel> | null;
+  sshMasterSocket?: string;
   sshBuffer: string;
   rpcSeq: number;
   pendingRpc: Map<number, { resolve: (val: unknown) => void; reject: (err: Error) => void; timer: NodeJS.Timeout }>;
@@ -157,12 +161,15 @@ interface SessionContext {
   sshArgs?: string[];
   sshRefreshPending?: boolean;
   nextQueueRefresh?: number;
+  queuePollDelay?: number;
   queueRefreshSequence?: number;
   annotationRevision?: number;
   nextWorkspaceRefresh?: number;
   nextSshRetry?: number;
   focusedJobId?: string;
   sshLogCursors?: Map<string, SshLogCursor>;
+  sshLogsPending?: Set<string>;
+  sshFinalLogs?: Map<string, string>;
   fileSelectionVersion?: number;
   connectionPending?: Promise<void>;
 }
@@ -262,6 +269,7 @@ function broadcastState(session: SessionContext) {
       eventState.set(res, new Map(entries));
     } catch {
       session.sseClients.delete(res);
+      session.visibleSseClients.delete(res);
     }
   }
 }
@@ -276,9 +284,8 @@ function closeSshProcesses(session: SessionContext) {
     session.sshProcess.kill();
     session.sshProcess = null;
   }
-  session.mlflowTunnel?.close();
-  session.state.connection.mlflowTunnelOpen = false;
   session.sshBuffer = '';
+  return session.mlflowTunnel?.close();
 }
 
 function destroySession(token: string, preserveLocalJobs = false) {
@@ -293,13 +300,14 @@ function destroySession(token: string, preserveLocalJobs = false) {
       if (record.submittedBy === token) requestLocalJobCancellation(record);
     }
   }
-  closeSshProcesses(session);
+  void closeSshProcesses(session)?.catch(() => {});
   for (const res of session.sseClients) {
     try {
       res.end();
     } catch {}
   }
   session.sseClients.clear();
+  session.visibleSseClients.clear();
   sessions.delete(token);
 }
 
@@ -534,6 +542,9 @@ function loadLocalHubState(rootDir: string): {
 
   for (const r of runs) {
     r.isBest = bestDoc.runId === r.id;
+    for (const artifact of r.artifacts ?? []) {
+      if (artifact.type === 'log' && typeof artifact.preview === 'string') artifact.preview = redactJobText(artifact.preview);
+    }
     if (r.status === 'RUNNING') {
       const active = localJobsByWorkspace.get(rootDir)?.get(r.jobId);
       if (active?.job.mlflowRunId !== r.id || active.job.user !== r.user) {
@@ -1013,12 +1024,13 @@ async function refreshSshQueue(session: SessionContext) {
       user: String(j.user || session.state.connection.user),
       script: 'train.py',
       partition: String(j.partition || 'gpu'),
-      gpus: 1,
+      gpus: 0,
       gpuType: 'GPU',
-      memoryGb: 64,
+      memoryGb: 0,
       timeLimit: String(j.timeLimit || '04:00:00'),
       state: schedulerState(String(j.state)),
       node: String(j.node || '—'),
+      resourceLabels: slurmResourceLabels(String(j.tres || ''), Number(j.nodeCount) || 0),
       runtime: String(j.runtime || '00:00:00'),
       runtimeSeconds: 0,
       estimatedStart: String(j.estimatedStart || '—'),
@@ -1077,10 +1089,11 @@ async function refreshSshQueue(session: SessionContext) {
         memoryGb: record.memoryGb ?? live?.memoryGb ?? 0,
         timeLimit: record.timeLimit ?? live?.timeLimit ?? '—',
         snapshotId: record.shared ? 'live-cluster' : record.snapshotId ?? 'live-cluster',
-        slurmScript: record.shared ? '' : record.slurmScript ?? '',
+        slurmScript: record.shared ? '' : redactJobText(record.slurmScript ?? ''),
         retryable: !record.shared && record.executionVersion === 2 && Boolean(record.recordKey),
+        arrayJob: record.arrayJob,
         recordKey: record.recordKey,
-        state, runtime, runnerType: 'slurm', runtimeSeconds: 0, node: live?.node ?? '—',
+        state, runtime, runnerType: 'slurm', runtimeSeconds: 0, node: live?.node ?? '—', resourceLabels: live?.resourceLabels,
         estimatedStart: live?.estimatedStart ?? '—', mlflowRunId: '', progress: null,
         logs: record.shared ? [] : old?.logs ?? [],
         failureReason: state === 'FAILED' ? record.state ?? old?.failureReason : undefined,
@@ -1100,6 +1113,11 @@ async function refreshSshQueue(session: SessionContext) {
         (!oldJob?.recordKey && !record.recordKey && oldJob?.snapshotId === record.snapshotId) ? previousRuns.get(id) : undefined;
       const status = job?.state === 'COMPLETED' ? 'FINISHED'
         : job?.state === 'FAILED' || job?.state === 'CANCELLED' ? 'FAILED' : job?.state ?? 'UNKNOWN';
+      if (!record.arrayJob && (status === 'FINISHED' || status === 'FAILED') &&
+          (!previousRun || (previousRun.status !== 'FINISHED' && previousRun.status !== 'FAILED')) &&
+          (previousRun || record.id === session.focusedJobId)) {
+        (session.sshFinalLogs ??= new Map()).set(record.id, record.recordKey ?? record.id + ':' + record.snapshotId);
+      }
       return {
         id, name: record.name, jobId: record.id, snapshotId: record.snapshotId!, recordKey: record.recordKey, user: record.user,
         status, startedAt: record.submittedAt, duration: job?.runtime || '00:00:00',
@@ -1128,26 +1146,31 @@ async function refreshSshQueue(session: SessionContext) {
 
 }
 
-async function refreshSshLog(session: SessionContext, jobId = session.focusedJobId) {
+async function refreshSshLog(session: SessionContext, jobId = session.focusedJobId, final = false) {
   const before = session.state.jobs.find((entry) => entry.id === jobId);
   const snapshotId = before?.snapshotId;
-  if (!jobId || !snapshotId || snapshotId === 'live-cluster') return;
+  if (!jobId || !snapshotId || snapshotId === 'live-cluster' || before.arrayJob) return;
   const cursors = session.sshLogCursors ??= new Map();
   const cursorKey = before?.recordKey ?? jobId + ':' + snapshotId;
-  const result = await callAgent(session, 'tail_log', { jobId, recordKey: before?.recordKey, cursor: cursors.get(cursorKey) });
+  const pending = session.sshLogsPending ??= new Set();
+  if (pending.has(cursorKey)) return;
+  pending.add(cursorKey);
+  const result = await callAgent(session, 'tail_log', { jobId, recordKey: before?.recordKey, cursor: cursors.get(cursorKey), final })
+    .finally(() => pending.delete(cursorKey));
   const job = session.state.jobs.find((entry) => entry.id === jobId && entry.snapshotId === snapshotId && entry.recordKey === before?.recordKey);
   if (!job || !Array.isArray(result.lines)) return;
-  job.logs = result.lines as string[];
+  job.logs = result.lines.filter((line): line is string => typeof line === 'string').slice(-200).map(formatJobLogLine);
   const cursor = result.cursor as SshLogCursor | null | undefined;
   if (cursor && typeof cursor.file === 'string' && Number.isSafeInteger(cursor.offset)) cursors.set(cursorKey, cursor);
   const run = session.state.runs.find((entry) => entry.jobId === jobId);
   if (!run) return;
   if (Array.isArray(result.appendedLines)) {
-    for (const line of result.appendedLines) if (typeof line === 'string') parseMetricsFromLogLine(line, run);
+    for (const line of result.appendedLines) if (typeof line === 'string') parseMetricsFromLogLine(formatJobLogLine(line), run);
   }
   run.artifacts = job.logs.length ? [{
     name: 'slurm-' + job.id + '.out', type: 'log', size: 'Tail preview', preview: job.logs.slice(-25).join('\n'),
   }] : [];
+  return result.hasMore === true;
 }
 
 function connectSsh(session: SessionContext): Promise<void> {
@@ -1155,30 +1178,37 @@ function connectSsh(session: SessionContext): Promise<void> {
   if (session.sshProcess && session.state.connection.sshConnected) return Promise.resolve();
   session.connectionPending = (async () => {
     if (!session.sshArgs) throw new Error('SSH connection settings are unavailable');
+    const reuseMaster = process.env.GRIDHELM_SSH_REUSE_MASTER === '1';
+    const [target] = session.sshArgs.slice(-2);
+    if (reuseMaster) {
+      const options = await runExec('ssh', [...session.sshArgs.slice(0, -2), '-G', target], process.cwd());
+      const socket = /^controlpath (.+)$/m.exec(options.stdout)?.[1]?.trimEnd();
+      if (!options.ok || !socket || socket === 'none') throw new Error('Set a ControlPath for this SSH target in your OpenSSH config.');
+      const checked = await runExec('ssh', ['-F', 'none', '-S', socket, '-O', 'check', target], process.cwd());
+      if (!checked.ok) throw new Error('Start the SSH master in your terminal, complete sign-in, and reconnect GridHelm.');
+      session.sshMasterSocket = socket;
+    }
     const child = spawn('ssh', [
-      '-S', 'none', '-o', 'ControlMaster=no', '-o', 'ClearAllForwardings=yes', ...session.sshArgs,
+      '-S', session.sshMasterSocket ?? 'none', '-o', 'ControlMaster=no', '-o', 'ClearAllForwardings=yes', ...session.sshArgs,
     ], { shell: false });
     session.sshProcess = child;
-    let stderr = '';
-    const disconnected = (message: string) => {
+    const disconnected = () => {
       if (session.sshProcess !== child) return;
-      closeSshProcesses(session);
+      void closeSshProcesses(session)?.catch(() => {});
       session.state.connection.sshConnected = false;
       session.state.connection.slurmQueue = observeSlurmQueue(session.state.connection.slurmQueue, false, Date.now());
-      session.state.connection.sshError = message;
+      session.state.connection.sshError = 'SSH connection interrupted. Reconnect to resume cluster updates.';
       broadcastState(session);
     };
-    child.on('error', (error) => disconnected(error.message));
-    child.stdin.on('error', (error) => disconnected(error.message));
-    child.on('exit', (code) => disconnected(stderr.trim() || 'SSH exited with code ' + code));
-    child.stderr.setEncoding('utf8').on('data', (chunk: string) => {
-      stderr = (stderr + chunk).slice(-8192);
-    });
+    child.on('error', disconnected);
+    child.stdin.on('error', disconnected);
+    child.on('exit', disconnected);
+    child.stderr.resume();
     child.stdout.setEncoding('utf8').on('data', (chunk: string) => {
       if (session.sshProcess !== child) return;
       session.sshBuffer += chunk;
       if (session.sshBuffer.length > 16 * 1024 * 1024) {
-        disconnected('SSH agent response exceeded the size limit');
+        disconnected();
         return;
       }
       const lines = session.sshBuffer.split('\n');
@@ -1209,9 +1239,9 @@ function connectSsh(session: SessionContext): Promise<void> {
       session.state.connection.sshConnected = true;
       delete session.state.connection.sshError;
       session.nextQueueRefresh = 0;
-      session.nextWorkspaceRefresh = Date.now() + 6000;
+      session.nextWorkspaceRefresh = Date.now() + 15000;
     } catch (error) {
-      disconnected(error instanceof Error ? error.message : 'SSH connection failed');
+      disconnected();
       throw error;
     }
   })().finally(() => { session.connectionPending = undefined; });
@@ -1219,7 +1249,7 @@ function connectSsh(session: SessionContext): Promise<void> {
 }
 
 async function pollSsh(session: SessionContext) {
-  if (session.sshRefreshPending || !session.sseClients.size) return;
+  if (session.sshRefreshPending || !session.visibleSseClients.size) return;
   session.sshRefreshPending = true;
   try {
     const now = Date.now();
@@ -1231,17 +1261,36 @@ async function pollSsh(session: SessionContext) {
     if (!session.state.connection.sshConnected) return;
     const refreshWorkspace = now >= (session.nextWorkspaceRefresh ?? 0);
     const refreshQueue = now >= (session.nextQueueRefresh ?? 0);
-    await refreshSshLog(session).catch(() => {});
+    if (session.state.jobs.some((job) => job.id === session.focusedJobId && job.state === 'RUNNING')) {
+      await refreshSshLog(session).catch(() => {});
+    }
     if (session.focusedJobId && (refreshWorkspace || refreshQueue)) broadcastState(session);
-    if (refreshWorkspace) {
-      session.nextWorkspaceRefresh = now + 6000;
+    if (refreshWorkspace && session.visibleSseClients.size) {
+      session.nextWorkspaceRefresh = now + 15000;
       await refreshSshState(session).catch(() => {});
     }
-    if (refreshQueue) {
-      session.nextQueueRefresh = now + 20000;
+    if (refreshQueue && session.visibleSseClients.size) {
       await refreshSshQueue(session).catch(() => {});
-      for (const run of session.state.runs.slice(0, 4)) {
+      const active = session.state.jobs.some((job) => job.state === 'RUNNING' || job.state === 'PENDING');
+      session.queuePollDelay = session.state.connection.slurmQueue?.status === 'fresh'
+        ? active ? 15000 : 60000
+        : Math.min(300000, Math.max(60000, (session.queuePollDelay ?? 15000) * 2));
+      session.nextQueueRefresh = Date.now() + session.queuePollDelay;
+      for (const run of session.state.runs.filter((run) => run.status === 'RUNNING').slice(0, 4)) {
+        if (!session.visibleSseClients.size) break;
         if (run.jobId !== session.focusedJobId) await refreshSshLog(session, run.jobId).catch(() => {});
+      }
+    }
+    if (session.visibleSseClients.size) {
+      const completed = session.sshFinalLogs?.entries().next().value;
+      if (completed && !session.sshLogsPending?.has(completed[1])) {
+        const [jobId, key] = completed;
+        session.sshFinalLogs?.delete(jobId);
+        const job = session.state.jobs.find((entry) => entry.id === jobId);
+        if (job && (job.recordKey ?? jobId + ':' + job.snapshotId) === key) {
+          const more = await refreshSshLog(session, jobId, true).catch(() => !session.state.connection.sshConnected);
+          if (more) session.sshFinalLogs?.set(jobId, key);
+        }
       }
     }
     broadcastState(session);
@@ -1252,7 +1301,24 @@ async function pollSsh(session: SessionContext) {
   }
 }
 
+function redactJobText(text: string) {
+  const plain = text.replace(/\x1b\[[\d;]*m/g, '');
+  const redacted = plain
+    .replace(/(?<![\w-])(["']?(?:[\w-]{0,80}(?:TOKEN|PASSWORD|PASSWD|SECRET|API[_-]?KEY|ACCESS[_-]?KEY)[\w-]{0,80}|AUTHORIZATION)["']?[ \t]*[:=][ \t]*)(?:"(?:\\[^\r\n]|[^"\\\r\n])*"?|'(?:\\[^\r\n]|[^'\\\r\n])*'?|(?:Bearer|Basic)[ \t]+\S+|[^\s,;]+)/gi, '$1[redacted]')
+    .replace(/\b(?:hf_[a-z0-9]{16,}|(?:AKIA|ASIA)[A-Z0-9]{16}|gh[pousr]_[a-z0-9]{16,})\b/gi, '[redacted]');
+  return redacted === plain ? text : redacted;
+}
+
+function formatJobLogLine(raw: string) {
+  if (raw.length > 65536) return '[long log line omitted]';
+  const frames = raw.replace(/\r+$/, '').split('\r');
+  const line = frames.at(-1) ?? '';
+  return redactJobText(line.replace(/\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x1b\[[\d;?]*[A-Za-ln-z]/g, ''))
+    .replace(/[\x00-\x08\x0b-\x1a\x1c-\x1f\x7f]/g, '').slice(0, 4096);
+}
+
 function parseMetricsFromLogLine(line: string, run: ExperimentRun, rootDir?: string) {
+  line = line.replace(/\x1b\[[\d;]*m/g, '');
   const trainMatch = line.match(/train_loss\s*[:=]\s*([0-9]+(?:\.[0-9]+)?)/i);
   const valMatch = line.match(/val_loss\s*[:=]\s*([0-9]+(?:\.[0-9]+)?)/i);
   const lossMatch = !trainMatch ? line.match(/\bloss\s*[:=]\s*([0-9]+(?:\.[0-9]+)?)/i) : null;
@@ -1343,7 +1409,8 @@ function launchLocalSubprocessJob(session: SessionContext, job: SlurmJob, snapDi
   const handleLines = (lines: string[]) => {
     if (finished) return;
     const run = getRun();
-    for (const line of lines) {
+    for (const raw of lines) {
+      const line = formatJobLogLine(raw);
       if (!line) continue;
       job.logs.push(line);
       if (job.logs.length > 200) job.logs.shift();
@@ -1399,7 +1466,7 @@ function launchLocalSubprocessJob(session: SessionContext, job: SlurmJob, snapDi
     } else {
       job.state = 'FAILED';
       job.estimatedStart = error ? 'Could not start' : 'Exited (' + code + ')';
-      job.failureReason = error ?? ('Process exited with code ' + code);
+      job.failureReason = redactJobText(error ?? ('Process exited with code ' + code));
       job.logs.push('[Error] ' + job.failureReason);
       run.status = 'FAILED';
     }
@@ -1459,7 +1526,8 @@ function launchLocalSubprocessJob(session: SessionContext, job: SlurmJob, snapDi
         GRIDHELM_RUN_ID: runId,
         GRIDHELM_WORKSPACE: rootDir,
         GRIDHELM_RUN_DIRECTORY: runDirectory,
-        MLFLOW_TRACKING_URI: 'file://' + path.join(rootDir, '.mlflow'),
+        MLFLOW_TRACKING_URI: process.env.MLFLOW_TRACKING_URI || pathToFileURL(path.join(rootDir, '.mlflow')).href,
+        MLFLOW_ALLOW_FILE_STORE: process.env.MLFLOW_ALLOW_FILE_STORE || 'true',
       },
     });
     let workspaceJobs = localJobsByWorkspace.get(rootDir);
@@ -1474,13 +1542,24 @@ function launchLocalSubprocessJob(session: SessionContext, job: SlurmJob, snapDi
     proc.once('spawn', () => job.logs.push('Working copy: ' + runDirectory));
     for (const stream of [proc.stdout, proc.stderr]) {
       let pending = '';
+      let longLine = false;
       stream.setEncoding('utf8');
       stream.on('data', (chunk: string) => {
         const lines = (pending + chunk).split(/\r?\n/);
-        pending = lines.pop()!.slice(-65536);
+        pending = lines.pop()!;
+        if (longLine && lines.length) {
+          lines[0] = '[long log line omitted]';
+          longLine = false;
+        }
+        if (pending.length > 65536) {
+          const overwrite = pending.lastIndexOf('\r', pending.length - 2);
+          pending = overwrite >= 0 ? pending.slice(overwrite + 1) : '';
+          longLine = overwrite < 0 || pending.length > 65536;
+          if (longLine) pending = '';
+        }
         handleLines(lines);
       });
-      stream.once('end', () => handleLines([pending]));
+      stream.once('end', () => handleLines([longLine ? '[long log line omitted]' : pending]));
     }
     proc.once('error', (error: NodeJS.ErrnoException) => {
       if (proc.pid === undefined && (error.code === 'ENOENT' || error.code === 'ENOTDIR')) {
@@ -1672,6 +1751,7 @@ post('/api/auth/login', async (req, res) => {
     currentDir: '.',
     selectedFilePath: null,
     sseClients: new Set(),
+    visibleSseClients: new Set(),
     sshProcess: null,
     mlflowTunnel: null,
     sshBuffer: '',
@@ -1777,7 +1857,7 @@ post('/api/auth/login', async (req, res) => {
     sessions.set(token, session);
     res.json({ ok: true, token, state: session.state });
   } catch (err: unknown) {
-    closeSshProcesses(session);
+    void closeSshProcesses(session)?.catch(() => {});
     const msg = err instanceof Error ? err.message : 'Unable to connect via SSH';
     res.status(502).json({
       error: `${msg}. Ensure key-based SSH access works to ${cleanUser}@${cleanHost} and the agent is installed at ${sshWorkspace.agentPath}.`,
@@ -1800,10 +1880,12 @@ app.get('/api/cluster/events', requireAuth, (req, res) => {
   res.flushHeaders();
 
   session.sseClients.add(res);
+  if (req.get('X-GridHelm-Visibility') !== 'hidden') session.visibleSseClients.add(res);
   broadcastState(session);
 
   res.once('close', () => {
     session.sseClients.delete(res);
+    session.visibleSseClients.delete(res);
   });
 });
 
@@ -2385,13 +2467,13 @@ post('/api/cluster/jobs/submit', requireAuth, async (req, res) => {
       };
       const sbatchRes = await callAgent(session, 'sbatch', { script: generatedScript, snapId, record });
       if (sbatchRes.error || !sbatchRes.jobId) {
-        res.status(502).json({ error: String(sbatchRes.error || 'Slurm did not return a job ID') });
+        res.status(502).json({ error: redactJobText(String(sbatchRes.error || 'Slurm did not return a job ID')) });
         return;
       }
       session.state.snapshots.unshift(snapshot);
       session.focusedJobId = String(sbatchRes.jobId);
       await refreshSshQueue(session).catch(() => {});
-      session.nextQueueRefresh = Date.now() + 20000;
+      session.nextQueueRefresh = Date.now() + 15000;
       broadcastState(session);
       res.json({ ok: true, job: { id: String(sbatchRes.jobId), snapshotId: snapId }, warning: sbatchRes.warning, state: session.state });
     } catch (err: unknown) {
@@ -2600,12 +2682,12 @@ post('/api/cluster/jobs/:id/resubmit', requireAuth, async (req, res) => {
       }
       const sbatchRes = await callAgent(session, 'resubmit_job', { jobId: src.id, recordKey: src.recordKey });
       if (sbatchRes.error || !sbatchRes.jobId) {
-        res.status(502).json({ error: String(sbatchRes.error || 'Slurm did not return a job ID') });
+        res.status(502).json({ error: redactJobText(String(sbatchRes.error || 'Slurm did not return a job ID')) });
         return;
       }
       session.focusedJobId = String(sbatchRes.jobId);
       await refreshSshQueue(session).catch(() => {});
-      session.nextQueueRefresh = Date.now() + 20000;
+      session.nextQueueRefresh = Date.now() + 15000;
       broadcastState(session);
       res.json({ ok: true, job: { id: String(sbatchRes.jobId || src.id) }, state: session.state });
     } catch (err: unknown) {
@@ -2711,8 +2793,12 @@ post('/api/cluster/mlflow/tunnel', requireAuth, async (req, res) => {
 
   if (session.mode === 'ssh') {
     if (!nextOpen) {
-      session.mlflowTunnel?.close();
-      res.json({ ok: true, state: session.state });
+      try {
+        await session.mlflowTunnel?.close();
+        res.json({ ok: true, state: session.state });
+      } catch {
+        res.status(503).json({ error: 'Could not confirm the MLflow port closed. Retry or stop the SSH master.', state: session.state });
+      }
       return;
     }
     if (!session.state.connection.sshConnected || !session.sshArgs) {
@@ -2723,7 +2809,7 @@ post('/api/cluster/mlflow/tunnel', requireAuth, async (req, res) => {
       if (!session.mlflowTunnel) {
         const [target] = session.sshArgs.slice(-2);
         // The tunnel shares the agent’s SSH policy and installs its own forward via the control socket.
-        const tunnel = startMlflowTunnel(session.sshArgs.slice(0, -2), target, () => {
+        const tunnel = startMlflowTunnel(session.sshArgs.slice(0, -2), target, session.sshMasterSocket, () => {
           if (session.mlflowTunnel !== tunnel) return;
           session.mlflowTunnel = null;
           session.state.connection.mlflowTunnelOpen = false;
@@ -2739,14 +2825,20 @@ post('/api/cluster/mlflow/tunnel', requireAuth, async (req, res) => {
       broadcastState(session);
       res.json({ ok: true, state: session.state });
     } catch {
-      res.status(503).json({ error: 'Could not open MLflow. Check that MLflow is running on the server and SSH port forwarding is allowed.', state: session.state });
+      try {
+        await session.mlflowTunnel?.close();
+      } catch {
+        res.status(503).json({ error: 'Could not confirm the MLflow port closed. Retry or stop the SSH master.', state: session.state });
+        return;
+      }
+      res.status(503).json({ error: 'Could not reach an approved MLflow service on port 5000. Check the service and your cluster’s forwarding policy.', state: session.state });
     }
     return;
   }
 
   if (nextOpen && !await isMlflowReady(5000)) {
     res.status(503).json({
-      error: 'MLflow is not ready on port 5000. Start it with "mlflow server --port 5000" and try again.',
+      error: 'MLflow is not ready on port 5000. Start it in your workspace with the .mlflow backend and try again.',
     });
     return;
   }
@@ -2767,7 +2859,7 @@ post('/api/cluster/reconnect', requireAuth, async (req, res) => {
           await refreshSshState(session);
         } catch {
           if (session.sshProcess === process) {
-            closeSshProcesses(session);
+            void closeSshProcesses(session)?.catch(() => {});
             session.state.connection.sshConnected = false;
           }
         }
@@ -2885,9 +2977,12 @@ post('/api/cluster/presence', requireAuth, async (req, res) => {
   }
 
   if (session.mode === 'ssh') {
-    session.focusedJobId = panel === 'jobs' ? /^Job #(\d+)$/.exec(target)?.[1]
+    session.focusedJobId = panel === 'jobs' ? /^Job #(\d+(?:_\d+)?)$/.exec(target)?.[1]
       : panel === 'results' ? /^slurm-(\d+)$/.exec(target)?.[1] : undefined;
     callAgent(session, 'presence', { user: session.state.connection.user, panel, target }).catch(() => {});
+    if (session.focusedJobId && session.visibleSseClients.size) {
+      void refreshSshLog(session).then(() => broadcastState(session)).catch(() => {});
+    }
   } else {
     updatePresenceFileLocal(session.state.connection.worktreePath, session.state.connection.user, panel, target);
     session.state.team = loadLocalPresence(session.state.connection.worktreePath);
@@ -2908,8 +3003,9 @@ post('/api/diagnose', requireAuth, (req, res) => {
 async function startServer() {
   const httpServer = http.createServer(app);
   for (const [signal, status] of [['SIGINT', 130], ['SIGTERM', 143]] as const) {
-    process.once(signal, () => {
-      for (const session of sessions.values()) closeSshProcesses(session);
+    process.once(signal, async () => {
+      httpServer.close();
+      await Promise.allSettled(Array.from(sessions.values(), (session) => closeSshProcesses(session)));
       process.exit(status);
     });
   }

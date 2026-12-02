@@ -21,11 +21,23 @@ export function validateWorkspacePath(relativePath: string, internal = false): s
 
 export function resolveWorkspacePath(root: string, relativePath: string, internal = false): string {
   const parts = validateWorkspacePath(relativePath, internal);
-  let target = fs.realpathSync.native(root);
+  const resolvedRoot = fs.realpathSync.native(root);
+  let target = resolvedRoot;
   for (const part of parts) {
     target = path.join(target, part);
-    if (fs.lstatSync(target, { throwIfNoEntry: false })?.isSymbolicLink()) {
+    const info = fs.lstatSync(target, { throwIfNoEntry: false });
+    if (info?.isSymbolicLink()) {
       throw new Error('Workspace symbolic links are not supported');
+    }
+    if (info && process.platform === 'win32') {
+      target = fs.realpathSync.native(target);
+      const relative = path.relative(resolvedRoot, target);
+      if (path.isAbsolute(relative) || relative === '..' || relative.startsWith('..' + path.sep)) {
+        throw new Error('Path must remain inside the workspace');
+      }
+      if (!internal && ['.git', '.hub'].includes(path.basename(target).toLowerCase())) {
+        throw new Error('Workspace metadata is private');
+      }
     }
   }
   return target;

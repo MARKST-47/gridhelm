@@ -1,5 +1,20 @@
 import type { SlurmJob, SlurmQueueHealth } from './src/types/cluster.ts';
 
+export function slurmResourceLabels(tres: string, nodes: number) {
+  const resources = tres.split(',');
+  const typed = resources.flatMap((resource) => {
+    const gpu = /^gres\/gpu:([\w.-]+)=(\d+)$/.exec(resource);
+    return gpu ? [gpu[2] + '× ' + gpu[1]] : [];
+  });
+  const total = resources.find((resource) => /^gres\/gpu=\d+$/.test(resource))?.slice(9);
+  const memory = resources.find((resource) => /^mem=\d+(?:\.\d+)?[KMGTPE]?$/i.test(resource))?.slice(4);
+  return [
+    ...(nodes > 0 ? [nodes + (nodes === 1 ? ' node' : ' nodes')] : []),
+    ...(typed.length ? typed : total && Number(total) > 0 ? [total + ' GPUs'] : []),
+    ...(memory ? [memory + ' RAM'] : []),
+  ];
+}
+
 export function sameSlurmRecord(left?: string, right?: string): boolean {
   return Boolean(left && right && left === right);
 }
