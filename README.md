@@ -4,74 +4,80 @@ GridHelm is a browser workspace for local Git repositories and Slurm clusters.
 Use it to edit files, manage Git branches, submit and monitor jobs, and track
 experiment runs.
 
-## Run locally
+## Start GridHelm on your Mac
 
-Install Bun and Node.js 22.12 or newer. From the project directory, run
-
-```sh
-bun install --frozen-lockfile
-bun run dev
-```
-
-Open [http://127.0.0.1:3000](http://127.0.0.1:3000). GridHelm is a
-single-user app that listens on loopback. Open projects you trust, since
-Local Folder mode uses the server process's filesystem and Git permissions.
-
-- **Local Folder** opens a directory on the machine running GridHelm. Enter a
-  username and the folder path. Local jobs need Python 3 on PATH, and Git
-  operations need Git on that machine. Local Folder runs Python directly.
-  Use SSH Cluster for Slurm jobs, even if Slurm is installed locally.
-
-## Connect to a cluster
-
-1. **Connect to your university VPN** if you normally need it for SSH. Run
-   GridHelm on the machine connected to the VPN. Use the same SSH address you
-   use in your terminal, such as `user@login.cluster.example`.
-2. **Find your project folder on the cluster.** SSH in as usual, go to the
-   directory with your code, and run `pwd`. Copy the full path it prints.
-   GridHelm uses that folder to browse your files and run jobs. Then type
-   `exit` to return to your own machine.
-3. **Install the GridHelm agent once.** On the GridHelm sign-in screen,
-   download `cluster_agent.py`. Open a terminal on your machine in the
-   folder where it downloaded, then run these commands with your SSH address:
+1. Install Bun and Node.js 22.12 or newer. If you have Homebrew, run:
 
    ```sh
-   ssh user@login.cluster.example "mkdir -p ~/bin"
-   scp cluster_agent.py user@login.cluster.example:bin/cluster_agent.py
+   brew install oven-sh/bun/bun
+   brew install node
    ```
 
-   GridHelm starts the agent over SSH with the server's `python3`. Use Python 3,
-   version 3.8 or later. Python 3.14 is included. To check which version GridHelm
-   will use, run `ssh user@login.cluster.example python3 --version` from your machine.
-   Copy the latest script again after updating GridHelm, including when using
-   Local Sync or resolving Git conflicts over SSH.
-4. **Sign in.** Pick **SSH Cluster**, enter your SSH address in **SSH Target**,
-   paste the path from `pwd` into **Worktree Path**, and click **Connect**.
+   You can also use the [Bun installer](https://bun.com/docs/installation) and
+   the [Node.js installer](https://nodejs.org/en/download).
 
-GridHelm uses key-based SSH without login prompts. To check whether that works,
-run `ssh -o BatchMode=yes user@login.cluster.example true` from your machine.
-If it fails, your terminal login may depend on an interactive password or MFA
-prompt that GridHelm cannot answer.
+2. Open Terminal in the GridHelm folder and run:
 
-### Connect to a Windows workstation
+   ```sh
+   bun install --frozen-lockfile
+   bun run dev
+   ```
 
-Windows OpenSSH can open a remote workspace for file editing and Git. Install
-Python 3.8 or newer on Windows and confirm that
-`ssh username@192.0.2.10 python --version` works from your Mac. For Git
-operations, Git for Windows must also be on the SSH account's PATH.
+3. Leave Terminal running and open [http://127.0.0.1:3000](http://127.0.0.1:3000).
 
-Download the current `cluster_agent.py` from the GridHelm sign-in screen.
-If it downloaded to your Mac's Downloads folder, upload it straight to your
-Windows home folder:
+## Choose where your project lives
 
-```sh
-scp ~/Downloads/cluster_agent.py username@192.0.2.10:cluster_agent.py
-```
+- **On your Mac:** Pick **Local Folder**, enter a display name, and paste the
+  full path to your project folder. Use the root folder for Git. Local jobs
+  run directly with Python 3, and Git operations use your installed Git.
+- **On a server:** Pick **SSH Cluster** and follow the steps below. Slurm jobs
+  require a Linux Slurm cluster. Windows SSH supports file editing and Git.
 
-In **SSH Cluster**, use the same SSH target and enter a full Windows path such
-as `C:\Users\username\My Project` in **Worktree Path**. Click **Connect**.
-SSH authentication must work without an interactive prompt. Job submission
-requires a Slurm cluster.
+### SSH setup
+
+1. Connect to your VPN if your server requires it. Open a second terminal
+   **on your Mac**, replace the example SSH address with your usual one, and
+   download the agent from the running app:
+
+   ```sh
+   target='user@server.example'
+   curl -fsS http://127.0.0.1:3000/api/cluster/agent.py -o ~/Downloads/cluster_agent.py
+   ```
+
+2. Use the commands for your server. It needs Python 3.8 or newer, and Git
+   must be on the server account's PATH if you want to use Git.
+
+   **Linux server**
+
+   ```sh
+   ssh -o BatchMode=yes "$target" python3 --version
+   ssh "$target" 'mkdir -p ~/bin'
+   scp ~/Downloads/cluster_agent.py "${target}:bin/cluster_agent.py"
+   ```
+
+   **Windows server**
+
+   ```sh
+   ssh -o BatchMode=yes "$target" python --version
+   scp ~/Downloads/cluster_agent.py "${target}:cluster_agent.py"
+   ```
+
+   The version check must work without a password or MFA prompt. If it
+   fails, check your SSH key and that you trust the server's host key. If
+   you use a custom port, use `ssh -p` and `scp -P`. For a jump host,
+   use `-J` with both commands. Enter the same settings in GridHelm's
+   **Jump host / Port** section.
+
+3. In GridHelm, enter the same address as **SSH Target** and the full project
+   folder on the server as **Worktree Path**. To find the path, SSH in, go to
+   your project folder, and run `pwd` on Linux, `cd` in Windows Command
+   Prompt, or `Get-Location` in PowerShell. Click **Connect**.
+
+After updating GridHelm, download and upload the current agent again, then
+reconnect. The agent runs under your SSH account.
+
+GridHelm is a single-user app. Keep it on localhost and open trusted
+projects. See [Security](SECURITY.md) for the trust model.
 
 ## Jobs and Git
 
@@ -95,9 +101,16 @@ GridHelm can remove verified terminal working copies after 30 days, including
 logs and artifacts inside those copies. Save outputs you want to keep outside
 the working copy.
 
-In the Git panel, select the files you reviewed before committing. GridHelm
-blocks private paths and asks you to resolve unrelated staged changes first.
-Finish in-progress merges and cherry-picks with Git directly.
+For **Commit**, select the files you reviewed and enter a message. If you
+switch branches, review and select the files again. Let Commit finish before
+running Git in another terminal or session. **Pull** uses rebase.
+If GridHelm cannot resolve a conflict, run `git status` in a
+terminal and finish the operation there. **Push** asks for confirmation and
+updates only the current branch's tracked remote branch. Use the terminal
+for workflows with a separate push remote or multiple push URLs.
+
+Drafts can only be saved to their original branch. If you switch branches,
+select your local folder again to resume Local Sync.
 
 ## Development
 
