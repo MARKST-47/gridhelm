@@ -1,3 +1,5 @@
+export const CLUSTER_AGENT_PROTOCOL = 4;
+
 export const CLUSTER_AGENT_PY = `#!/usr/bin/env python3
 """
 GridHelm Cluster Agent — Single-file, zero-dependency Python 3 agent.
@@ -11,6 +13,7 @@ from contextlib import contextmanager
 import os
 import re
 import shutil
+import shlex
 import stat
 import subprocess
 import sys
@@ -38,6 +41,18 @@ def invalid_windows_name(name):
     return ":" in name or name.endswith((".", " ")) or Path(name).is_reserved()
 
 
+def slurm_environment():
+    return {
+        key: value for key, value in os.environ.items()
+        if key not in {"SLURM_CLUSTERS", "SLURM_TIME_FORMAT", "SBATCH_CLUSTERS", "SCANCEL_CLUSTERS"}
+        and not key.startswith(("SQUEUE_", "SACCT_", "SCANCEL_"))
+    }
+
+
+SLURM_SEPARATOR = chr(31)
+unsupported_scheduler_json = set()
+
+
 def run_cmd(args, cwd=None, timeout=15, trim=True):
     try:
         proc = subprocess.run(
@@ -47,6 +62,7 @@ def run_cmd(args, cwd=None, timeout=15, trim=True):
             encoding="utf-8" if trim else None,
             errors="surrogateescape" if trim else None,
             timeout=timeout,
+            env=slurm_environment() if args[0] in {"squeue", "sacct", "scancel"} else None,
         )
     except FileNotFoundError:
         return 127, "", f"{args[0]} is unavailable"
@@ -74,8 +90,11 @@ def resolve_safe_path(rel_path: str, internal=False) -> Path:
             os.name == "nt" and info.st_file_attributes & stat.FILE_ATTRIBUTE_REPARSE_POINT
         ):
             raise ValueError("Workspace links are not supported")
-        if os.name == "nt" and not internal and target.resolve().name.lower() in {".git", ".hub"}:
-            raise ValueError("Workspace metadata is private")
+        if os.name == "nt":
+            target = target.resolve()
+            target.relative_to(WORKSPACE_ROOT)
+            if not internal and target.name.lower() in {".git", ".hub"}:
+                raise ValueError("Workspace metadata is private")
     return target
 
 
@@ -95,7 +114,7 @@ def list_folder(rel_path="."):
     entries = []
     skip = {".git", "__pycache__", "checkpoints", ".venv", ".hub", "node_modules"}
     for entry in sorted(os.scandir(target), key=lambda e: (not e.is_dir(), e.name)):
-        if entry.name.lower() in skip or entry.is_symlink():
+        if entry.name.lower() in skip or entry.name.startswith(".gridhelm-save-") or entry.is_symlink():
             continue
         info = entry.stat(follow_symlinks=False)
         if os.name == "nt" and info.st_file_attributes & stat.FILE_ATTRIBUTE_REPARSE_POINT:
@@ -135,40 +154,101 @@ def read_file(rel_path: str):
     }
 
 
-def write_file(rel_path: str, content: str, expected_mtime_ms=None, create_only=False, sync=False):
+def write_file(rel_path: str, content: str, expected_mtime_ms=None, create_only=False, sync=False, expected_branch=None):
     target = resolve_safe_path(rel_path)
-    if expected_mtime_ms is not None:
-        if not target.is_file():
-            return {
-                "conflict": True,
-                "error": "File was removed or replaced since you opened it.",
-                "serverContent": "",
-            }
-        current_mtime_ms = int(target.stat().st_mtime * 1000)
-        if current_mtime_ms != int(expected_mtime_ms):
-            conflict = {
-                "conflict": True,
-                "error": "File changed on server since you opened it.",
-                "serverMtimeMs": current_mtime_ms,
-            }
-            with target.open("rb") as updated:
-                data = updated.read(INLINE_FILE_MAX_BYTES + 1)
-            if len(data) > INLINE_FILE_MAX_BYTES:
-                conflict["error"] = "File changed and now exceeds 2 MB. Save your draft elsewhere and inspect the server version over SSH."
-            else:
-                conflict["serverContent"] = data.decode("utf-8", errors="replace")
-            return conflict
-    if not sync and not create_only and ("\\n" in content or "\\r" in content) and target.is_file():
+    if create_only:
+        target.parent.mkdir(parents=True, exist_ok=True)
+        with target.open("x", encoding="utf-8", newline="") as output:
+            output.write(content)
+        saved = target.stat()
+        return {"ok": True, "mtimeMs": int(saved.st_mtime * 1000), "sizeBytes": saved.st_size}
+
+    def file_stat():
+        try:
+            return resolve_safe_path(rel_path).lstat()
+        except FileNotFoundError:
+            return None
+
+    def conflict(info):
+        if info is None or not stat.S_ISREG(info.st_mode):
+            return {"conflict": True, "error": "File was removed or replaced since you opened it.", "serverContent": ""}
+        result = {
+            "conflict": True,
+            "error": "File changed on server since you opened it.",
+            "serverMtimeMs": int(info.st_mtime * 1000),
+        }
+        with target.open("rb") as updated:
+            data = updated.read(INLINE_FILE_MAX_BYTES + 1)
+        if len(data) > INLINE_FILE_MAX_BYTES:
+            result["error"] = "File changed and now exceeds 2 MB. Save your draft elsewhere and inspect the server version over SSH."
+        else:
+            result["serverContent"] = data.decode("utf-8", errors="replace")
+        return result
+
+    def revision(info, descriptor=False):
+        if info is None:
+            return None
+        # Windows can report different ctimes for the same path and open descriptor.
+        return (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns) + (() if descriptor and os.name == "nt" else (info.st_ctime_ns,))
+
+    original = file_stat()
+    if (original is not None and not stat.S_ISREG(original.st_mode)) or (
+        expected_mtime_ms is not None and (original is None or int(original.st_mtime * 1000) != int(expected_mtime_ms))
+    ):
+        return conflict(original)
+    if original is not None and not os.access(target, os.W_OK):
+        raise PermissionError("The workspace file is not writable")
+    if not sync and ("\\n" in content or "\\r" in content) and original is not None:
         # The editor normalizes newlines. Keep the convention used on disk.
         with target.open("rb") as existing:
             ending = re.search(br"\\r\\n|\\n|\\r", existing.read(INLINE_FILE_MAX_BYTES))
         if ending:
             content = re.sub(r"\\r\\n|\\n|\\r", ending.group().decode("ascii"), content)
+    def check_write():
+        if expected_branch is not None and current_branch() != expected_branch:
+            return {"branchChanged": True, "syncPaused": sync,
+                    "error": "The branch no longer matches this edit. Switch back to the original branch before saving."}
+        current = file_stat()
+        if revision(current) != revision(original):
+            return conflict(current)
+        return None
+
+    data = content.encode("utf-8")
     target.parent.mkdir(parents=True, exist_ok=True)
-    with target.open("x" if create_only else "w", encoding="utf-8", newline="") as output:
-        output.write(content)
-    stat = target.stat()
-    return {"ok": True, "mtimeMs": int(stat.st_mtime * 1000), "sizeBytes": stat.st_size}
+    can_replace = original is None
+    if original is not None and hasattr(os, "listxattr") and original.st_nlink == 1:
+        parent = target.parent.stat()
+        group = parent.st_gid if parent.st_mode & stat.S_ISGID else os.getegid()
+        try:
+            can_replace = (original.st_uid == os.geteuid() and original.st_gid == group
+                           and not os.listxattr(target) and not os.listxattr(target.parent))
+        except OSError:
+            pass
+    if can_replace:
+        fd, temporary = tempfile.mkstemp(prefix=".gridhelm-save-", dir=target.parent)
+        try:
+            with os.fdopen(fd, "wb") as output:
+                output.write(data)
+            rejected = check_write()
+            if rejected:
+                return rejected
+            if original is not None:
+                os.chmod(temporary, original.st_mode & 0o777)
+            os.replace(temporary, target)
+        finally:
+            Path(temporary).unlink(missing_ok=True)
+    else:
+        # Keep the existing inode when replacement could change access.
+        rejected = check_write()
+        if rejected:
+            return rejected
+        with target.open("r+b") as output:
+            if revision(os.fstat(output.fileno()), descriptor=True) != revision(original, descriptor=True):
+                return conflict(file_stat())
+            output.write(data)
+            output.truncate()
+    saved = target.stat()
+    return {"ok": True, "mtimeMs": int(saved.st_mtime * 1000), "sizeBytes": saved.st_size}
 
 
 def current_branch():
@@ -185,7 +265,7 @@ def git_overview():
     branch = current_branch() or "HEAD"
     _, branches_raw, _ = run_cmd(["git", "branch", "--format=%(refname:short)"])
     _, status_raw, _ = run_cmd(
-        ["git", "status", "--porcelain=v1", "-z", "--no-renames", "--untracked-files=all"], trim=False,
+        ["git", "--no-optional-locks", "status", "--porcelain=v1", "-z", "--no-renames", "--untracked-files=all"], trim=False,
     )
     _, log_raw, _ = run_cmd(["git", "log", "-z", "-n", "12", "--pretty=format:%H%x00%h%x00%an%x00%s%x00%cr"], trim=False)
     dirty_paths = []
@@ -406,7 +486,7 @@ def snapshot_plan(source, git_source=False):
     files = []
     total_bytes = 0
     for relative in paths:
-        if relative.is_absolute() or ".." in relative.parts or any(excluded_snapshot_name(part) for part in relative.parts):
+        if relative.is_absolute() or ".." in relative.parts or any(excluded_snapshot_name(part) for part in relative.parts) or relative.name.startswith(".gridhelm-save-"):
             continue
         path = source
         for part in relative.parts:
@@ -514,25 +594,114 @@ def workdir_record_key(workdir):
     return hashlib.sha256(os.fsencode(path)).hexdigest()
 
 
+def scheduler_json(args, timeout=5):
+    if args[0] in unsupported_scheduler_json:
+        return None
+    rc, out, error = run_cmd([*args, "--json"], timeout=timeout)
+    if rc != 0:
+        if "json" in error.lower() and re.search(r"unrecognized|unknown|invalid option|unsupported", error, re.I):
+            unsupported_scheduler_json.add(args[0])
+        return None
+    try:
+        result = json.loads(out)
+        if isinstance(result, dict) and not result.get("errors") and isinstance(result.get("jobs"), list):
+            return result["jobs"]
+    except ValueError:
+        pass
+    return None
+
+
+def slurm_number(value):
+    if isinstance(value, dict):
+        value = value.get("number") if value.get("set") and not value.get("infinite") else None
+    return value if type(value) is int and 0 <= value < 0xfffffffe else None
+
+
+def slurm_duration(seconds):
+    seconds = max(0, seconds)
+    days, remaining = divmod(seconds, 86400)
+    hours, remaining = divmod(remaining, 3600)
+    minutes, seconds = divmod(remaining, 60)
+    return (f"{days}-" if days else "") + f"{hours:02}:{minutes:02}:{seconds:02}"
+
+
+def json_queue(jobs, owner):
+    result = []
+    seen = set()
+    now = int(time.time())
+    for job in jobs:
+        job_id = slurm_number(job["job_id"])
+        state = job["job_state"]
+        user = job["user_name"]
+        workdir = job["current_working_directory"]
+        if not job_id or not isinstance(state, list) or not state or not isinstance(state[0], str):
+            raise ValueError("Unexpected Slurm job identity or state")
+        if slurm_number(job.get("het_job_id")):
+            raise ValueError("Use CLI display IDs for heterogeneous jobs")
+        if not isinstance(user, str) or not isinstance(workdir, str):
+            raise ValueError("Unexpected Slurm user or working directory")
+        if user != owner:
+            continue
+        display_id = str(job_id)
+        array = slurm_number(job.get("array_job_id"))
+        if array:
+            tasks = job.get("array_task_string")
+            task = slurm_number(job.get("array_task_id"))
+            if isinstance(tasks, str) and re.fullmatch(r"[0-9,.%:-]+", tasks):
+                display_id = f"{array}_[{tasks}]"
+            elif task is not None:
+                display_id = f"{array}_{task}"
+            else:
+                raise ValueError("Invalid Slurm array display ID")
+        if display_id in seen:
+            raise ValueError("Duplicate Slurm display ID")
+        seen.add(display_id)
+        start = slurm_number(job.get("start_time"))
+        limit = slurm_number(job.get("time_limit"))
+        result.append({
+            "id": display_id, "name": job.get("name") or "job", "user": user, "state": state[0],
+            "runtime": slurm_duration(now - start if start and state[0] != "PENDING" else 0),
+            "timeLimit": slurm_duration(limit * 60) if limit is not None else "—",
+            "node": job.get("nodes") or job.get("state_reason") or "—", "partition": job.get("partition") or "",
+            "estimatedStart": time.strftime("%Y-%m-%dT%H:%M:%S", time.localtime(start)) if start else "—",
+            "recordKey": workdir_record_key(workdir),
+            "tres": job.get("tres_alloc_str") or job.get("tres_req_str") or "",
+            "nodeCount": slurm_number(job.get("node_count")) or 0,
+        })
+    return result
+
+
 def query_squeue():
-    fmt = "%i|%j|%u|%T|%M|%l|%D|%R|%P|%S|%Z"
-    users = {m.get("name", "") for m in read_hub_state()["team"] if isinstance(m, dict)} | {getpass.getuser()}
-    users = sorted(user for user in users if isinstance(user, str) and re.fullmatch(r"[a-zA-Z0-9_][a-zA-Z0-9_.-]*", user))
-    if not users:
+    user = getpass.getuser()
+    if not re.fullmatch(r"[a-zA-Z0-9_][a-zA-Z0-9_.-]*", user):
         return {"available": False, "jobs": []}
-    rc, out, err = run_cmd(["squeue", "-h", "--user", ",".join(users), "-o", fmt])
+    command = ["squeue", "--local", "--user", user]
+    structured = scheduler_json(command, timeout=4)
+    if structured is not None:
+        try:
+            return {"available": True, "jobs": json_queue(structured, user)}
+        except (KeyError, TypeError, ValueError, OverflowError, OSError):
+            pass
+    fmt = SLURM_SEPARATOR.join(("%i", "%u", "%T", "%M", "%l", "%D", "%R", "%P", "%S", "%Z", "%j"))
+    rc, out, err = run_cmd([*command, "-h", "-o", fmt], timeout=5)
     if rc != 0:
         return {"available": False, "error": err, "jobs": []}
     jobs = []
+    seen = set()
     for line in out.splitlines():
-        parts = line.split("|", 10)
-        if len(parts) >= 10:
-            jobs.append({
-                "id": parts[0], "name": parts[1], "user": parts[2],
-                "state": parts[3], "runtime": parts[4], "timeLimit": parts[5],
-                "nodes": parts[6], "node": parts[7], "partition": parts[8],
-                "estimatedStart": parts[9], "recordKey": workdir_record_key(parts[10]) if len(parts) == 11 else "",
-            })
+        parts = line.split(SLURM_SEPARATOR)
+        if (len(parts) != 11 or parts[0] in seen
+                or not re.fullmatch(r"[0-9]+(?:_(?:[0-9]+|\\[[0-9,.%:-]+\\])|[+][0-9]+)?", parts[0])
+                or parts[1] != user or not re.fullmatch(r"[A-Z_]+", parts[2])
+                or not parts[5].isdigit()):
+            return {"available": False, "error": "Unexpected squeue output format", "jobs": []}
+        seen.add(parts[0])
+        jobs.append({
+            "id": parts[0], "user": parts[1], "state": parts[2], "runtime": parts[3], "timeLimit": parts[4],
+            "node": parts[6], "partition": parts[7], "estimatedStart": parts[8],
+            "recordKey": workdir_record_key(parts[9]), "name": parts[10],
+            "nodeCount": int(parts[5]),
+        })
     return {"available": True, "jobs": jobs}
 
 
@@ -613,6 +782,20 @@ def publish_job_summary(record, stem=None):
 
 
 def submit_sbatch(slurm_script: str, snap_id: str, record=None):
+    array_job = bool(os.environ.get("SBATCH_ARRAY_INX"))
+    for line in slurm_script.splitlines():
+        line = line.lstrip()
+        if line.startswith(("#SBATCH ", "#SBATCH" + chr(9))):
+            try:
+                options = shlex.split(line[7:], comments=True)
+            except ValueError:
+                return {"error": "A Slurm directive has invalid quoting."}
+            if any(option.startswith("-M") or option.split("=", 1)[0] == "--clusters" for option in options):
+                return {"error": "Submit jobs for other clusters from the terminal."}
+            if any(option.startswith("-a") or option.split("=", 1)[0] == "--array" for option in options):
+                array_job = True
+        elif line and not line.startswith("#"):
+            break
     snapshot = snapshot_path(snap_id)
     if not snapshot.is_dir():
         raise ValueError("Job snapshot is missing")
@@ -632,7 +815,7 @@ def submit_sbatch(slurm_script: str, snap_id: str, record=None):
             input=slurm_script,
             cwd=str(WORKSPACE_ROOT),
             env={
-                **os.environ,
+                **slurm_environment(),
                 "GRIDHELM_SNAPSHOT": snap_id,
                 "GRIDHELM_RUN_DIRECTORY": str(run_directory),
                 "GRIDHELM_WORKSPACE": str(WORKSPACE_ROOT),
@@ -662,6 +845,7 @@ def submit_sbatch(slurm_script: str, snap_id: str, record=None):
             "slurmScript": slurm_script,
             "executionVersion": 2,
             "recordKey": record_key,
+            "arrayJob": array_job,
             "logPath": (run_directory / f"slurm-{job_id}.out").relative_to(WORKSPACE_ROOT).as_posix(),
         }
         job.pop("state", None)
@@ -915,15 +1099,8 @@ def job_history(active_ids, live_keys=None):
     missing = [job_id for job_id, job in records.items() if job_id not in active_ids and job["recordKey"] and not is_terminal_job_state(job.get("state"))]
     if missing:
         try:
-            rc, out, _ = run_cmd(["sacct", "--duplicates", "-n", "-X", "-P", "-j", ",".join(missing), "-o", "JobIDRaw,State,Elapsed,WorkDir"], timeout=5)
-            if rc == 0:
-                accounting = {}
-                for line in out.splitlines():
-                    fields = line.split("|", 3)
-                    if len(fields) == 4:
-                        key = workdir_record_key(fields[3])
-                        if key:
-                            accounting[(fields[0], key)] = (fields[1], fields[2])
+            accounting = scheduler_accounting(missing)
+            if accounting:
                 for job_id in missing:
                     job = records[job_id]
                     key = job["recordKey"]
@@ -962,11 +1139,45 @@ def job_history(active_ids, live_keys=None):
     return {"records": list(records.values())}
 
 
+def scheduler_accounting(job_ids):
+    command = ["sacct", "--local", "--duplicates", "-X", "-S", "now-7days", "-u", getpass.getuser(), "-j", ",".join(job_ids)]
+    jobs = scheduler_json(command, timeout=4)
+    if jobs is not None:
+        try:
+            accounting = {}
+            for job in jobs:
+                job_id = slurm_number(job["job_id"])
+                state = job["state"]["current"]
+                workdir = job["working_directory"]
+                if (not job_id or not isinstance(state, list) or not state
+                        or not isinstance(state[0], str) or not isinstance(workdir, str)):
+                    raise ValueError("Unexpected Slurm accounting record")
+                key = workdir_record_key(workdir)
+                if key:
+                    elapsed = slurm_number(job["time"]["elapsed"])
+                    accounting[(str(job_id), key)] = (state[0], slurm_duration(elapsed) if elapsed is not None else "")
+            return accounting
+        except (KeyError, TypeError, ValueError):
+            pass
+    rc, out, _ = run_cmd([*command, "-n", "-P", "-o", "JobIDRaw,State,Elapsed,WorkDir"], timeout=5)
+    if rc != 0:
+        return {}
+    accounting = {}
+    for line in out.splitlines():
+        fields = line.split("|")
+        if len(fields) != 4 or not re.fullmatch(r"[0-9]+", fields[0]) or not fields[1]:
+            return {}
+        key = workdir_record_key(fields[3])
+        if key:
+            accounting[(fields[0], key)] = (fields[1], fields[2])
+    return accounting
+
+
 def cancel_job(job_id: str, expected_key=None):
     if not re.fullmatch(r"[0-9]+(?:_[0-9]+)?", job_id):
         raise ValueError("Invalid Slurm job ID")
     if expected_key is not None:
-        rc, workdir, err = run_cmd(["squeue", "-h", "-j", job_id, "-o", "%Z"])
+        rc, workdir, err = run_cmd(["squeue", "--local", "-h", "-j", job_id, "-o", "%Z"])
         if rc or not expected_key or workdir_record_key(workdir) != expected_key:
             return {"ok": False, "error": err or "This Slurm job ID refers to a different attempt. Refresh the queue and try again."}
     rc, _, err = run_cmd(["scancel", "--", job_id])
@@ -1006,10 +1217,10 @@ def tail_log(log_path: str, lines: int = 80):
     return {"lines": content[-min(200, max(1, lines)):]}
 
 
-def read_job_log(log_path, cursor):
+def read_job_log(log_path, cursor, final=False):
     target = resolve_safe_path(log_path, internal=True)
     if not target.is_file():
-        return {"lines": [], "appendedLines": [], "cursor": None}
+        return {"lines": [], "appendedLines": [], "cursor": None, "hasMore": False}
     limit = 65536
     newline = bytes([10])
     with target.open("rb") as log:
@@ -1018,7 +1229,16 @@ def read_job_log(log_path, cursor):
         end = info.st_size
         tail_start = max(0, end - limit)
         log.seek(tail_start)
-        lines = log.read(limit).decode("utf-8", errors="replace").splitlines()[-200:]
+        data = log.read(limit)
+        if tail_start:
+            log.seek(tail_start - 1)
+            if log.read(1) != newline:
+                _, boundary, remainder = data.partition(newline)
+                data = remainder if boundary else data.rpartition(bytes([13]))[2] if bytes([13]) in data else b""
+        lines = data.decode("utf-8", errors="replace").split(chr(10))
+        if lines and not lines[-1]:
+            lines.pop()
+        lines = lines[-200:]
 
         offset = cursor.get("offset") if isinstance(cursor, dict) and cursor.get("file") == identity else None
         if isinstance(offset, int) and 0 <= offset <= end:
@@ -1041,9 +1261,12 @@ def read_job_log(log_path, cursor):
         discard = boundary < 0
         chunk = chunk[consumed:]
     boundary = chunk.rfind(newline)
-    if boundary >= 0:
+    if final and chunk and offset + consumed + len(chunk) == end:
+        consumed += len(chunk)
+        appended = chunk.rstrip(newline).decode("utf-8", errors="replace").split(chr(10))
+    elif boundary >= 0:
         consumed += boundary + 1
-        appended = chunk[:boundary + 1].decode("utf-8", errors="replace").splitlines()
+        appended = chunk[:boundary].decode("utf-8", errors="replace").split(chr(10))
     elif len(chunk) == limit:
         consumed += len(chunk)
         discard = True
@@ -1051,6 +1274,7 @@ def read_job_log(log_path, cursor):
         "lines": lines,
         "appendedLines": appended,
         "cursor": {"file": identity, "offset": offset + consumed, "discard": discard},
+        "hasMore": offset + consumed < end,
     }
 
 
@@ -1119,7 +1343,7 @@ def handle_request(req):
         rc_sq, slurm_ver, _ = run_cmd(["squeue", "--version"])
         return {
             "ok": True,
-            "protocolVersion": 3,
+            "protocolVersion": ${CLUSTER_AGENT_PROTOCOL},
             "windowsWorkspace": os.name == "nt",
             "pid": os.getpid(),
             "ramMb": get_rss_mb(),
@@ -1139,7 +1363,7 @@ def handle_request(req):
         if current is None or current != params.get("expectedBranch"):
             return {"branchChanged": True, "syncPaused": sync,
                     "error": "The branch no longer matches this edit. Switch back to the original branch before saving."}
-        return write_file(params["path"], params["content"], params.get("expectedMtimeMs"), sync=sync)
+        return write_file(params["path"], params["content"], params.get("expectedMtimeMs"), sync=sync, expected_branch=current)
     if method == "git_overview":
         return git_overview()
     if method == "git_commit_branch":
@@ -1194,7 +1418,7 @@ def handle_request(req):
         job_id = params["jobId"]
         record = private_job_record(job_id, params.get("recordKey"))
         log_path = record.get("logPath") or f".hub/logs/slurm-{job_id}.out"
-        return read_job_log(log_path, params.get("cursor"))
+        return read_job_log(log_path, params.get("cursor"), final=params.get("final") is True)
     if method == "nvidia_smi":
         return query_nvidia_smi()
     if method == "presence":
