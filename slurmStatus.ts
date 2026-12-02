@@ -1,5 +1,10 @@
 import type { SlurmJob, SlurmQueueHealth } from './src/types/cluster.ts';
 
+export function retrySlurmLogRead(failures: number, now: number) {
+  const delayMs = [2000, 4000, 8000][failures];
+  return delayMs === undefined ? undefined : { failures: failures + 1, retryAt: now + delayMs };
+}
+
 export function slurmResourceLabels(tres: string, nodes: number) {
   const resources = tres.split(',');
   const typed = resources.flatMap((resource) => {

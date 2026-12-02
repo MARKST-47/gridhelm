@@ -12,8 +12,8 @@ import { isLocalRequest, resolveWorkspacePath, validateWorkspacePath } from './w
 import { CommitBranchChanged, CommitError, CommitInterrupted, commitReviewedPaths, isProtectedGitPath, readGitChanges } from './gitWorkspace.ts';
 import { copyLocalSnapshot, enforceLocalSnapshotBudget, localGitSnapshotCandidates, prepareLocalSnapshot, removeLocalCopy } from './localSnapshot.ts';
 import { makeSlurmScript, parseJobRequest } from './slurm.ts';
-import { matchesSlurmAction, observeSlurmQueue, reconcileSlurmState, sameSlurmRecord, schedulerState, slurmResourceLabels } from './slurmStatus.ts';
-import { CLUSTER_AGENT_PY } from './src/data/agentScript.ts';
+import { matchesSlurmAction, observeSlurmQueue, reconcileSlurmState, retrySlurmLogRead, sameSlurmRecord, schedulerState, slurmResourceLabels } from './slurmStatus.ts';
+import { CLUSTER_AGENT_PROTOCOL, CLUSTER_AGENT_PY } from './src/data/agentScript.ts';
 import { parseSshWorkspace } from './sshWorkspace.ts';
 import { isMlflowReady, startMlflowTunnel } from './sshTunnel.ts';
 import type {
@@ -46,6 +46,7 @@ const PORT = 3000;
 const HOST = '127.0.0.1';
 const launchKey = crypto.randomBytes(32).toString('hex');
 const MAX_EDITOR_BYTES = 2 * 1024 * 1024;
+const AGENT_UPGRADE_REQUIRED = 'Download and install the current GridHelm agent for your server.';
 const PRODUCTION_CSP = [
   "default-src 'none'",
   "script-src 'self'",
@@ -169,7 +170,7 @@ interface SessionContext {
   focusedJobId?: string;
   sshLogCursors?: Map<string, SshLogCursor>;
   sshLogsPending?: Set<string>;
-  sshFinalLogs?: Map<string, string>;
+  sshFinalLogs?: Map<string, { key: string; failures: number; retryAt: number }>;
   fileSelectionVersion?: number;
   connectionPending?: Promise<void>;
 }
@@ -1113,14 +1114,14 @@ async function refreshSshQueue(session: SessionContext) {
         (!oldJob?.recordKey && !record.recordKey && oldJob?.snapshotId === record.snapshotId) ? previousRuns.get(id) : undefined;
       const status = job?.state === 'COMPLETED' ? 'FINISHED'
         : job?.state === 'FAILED' || job?.state === 'CANCELLED' ? 'FAILED' : job?.state ?? 'UNKNOWN';
-      if (!record.arrayJob && (status === 'FINISHED' || status === 'FAILED') &&
+      if (job && (status === 'FINISHED' || status === 'FAILED') &&
           (!previousRun || (previousRun.status !== 'FINISHED' && previousRun.status !== 'FAILED')) &&
           (previousRun || record.id === session.focusedJobId)) {
-        (session.sshFinalLogs ??= new Map()).set(record.id, record.recordKey ?? record.id + ':' + record.snapshotId);
+        queueFinalSshLog(session, job);
       }
       return {
         id, name: record.name, jobId: record.id, snapshotId: record.snapshotId!, recordKey: record.recordKey, user: record.user,
-        status, startedAt: record.submittedAt, duration: job?.runtime || '00:00:00',
+        status, startedAt: record.submittedAt, duration: job?.runtime || '00:00:00', statusDetail: previousRun?.statusDetail,
         isBest: ((annotationsCurrent || !previousRun) ? record.isBest : previousRun.isBest) ?? false,
         notes: ((annotationsCurrent || !previousRun) ? record.notes : previousRun.notes) ?? [],
         params: { script: record.script ?? '', partition: record.partition, gpus: record.gpus ?? 0, mem_gb: record.memoryGb ?? 0 },
@@ -1146,6 +1147,15 @@ async function refreshSshQueue(session: SessionContext) {
 
 }
 
+function queueFinalSshLog(session: SessionContext, job: SlurmJob) {
+  if (job.arrayJob || job.snapshotId === 'live-cluster') return;
+  const key = job.recordKey ?? job.id + ':' + job.snapshotId;
+  const queue = session.sshFinalLogs ??= new Map();
+  if (queue.get(job.id)?.key !== key) {
+    queue.set(job.id, { key, failures: 0, retryAt: 0 });
+  }
+}
+
 async function refreshSshLog(session: SessionContext, jobId = session.focusedJobId, final = false) {
   const before = session.state.jobs.find((entry) => entry.id === jobId);
   const snapshotId = before?.snapshotId;
@@ -1158,12 +1168,16 @@ async function refreshSshLog(session: SessionContext, jobId = session.focusedJob
   const result = await callAgent(session, 'tail_log', { jobId, recordKey: before?.recordKey, cursor: cursors.get(cursorKey), final })
     .finally(() => pending.delete(cursorKey));
   const job = session.state.jobs.find((entry) => entry.id === jobId && entry.snapshotId === snapshotId && entry.recordKey === before?.recordKey);
-  if (!job || !Array.isArray(result.lines)) return;
+  if (!job) return;
+  if (!Array.isArray(result.lines) || (final && typeof result.hasMore !== 'boolean')) {
+    throw new Error('The SSH agent returned an invalid log response.');
+  }
   job.logs = result.lines.filter((line): line is string => typeof line === 'string').slice(-200).map(formatJobLogLine);
   const cursor = result.cursor as SshLogCursor | null | undefined;
   if (cursor && typeof cursor.file === 'string' && Number.isSafeInteger(cursor.offset)) cursors.set(cursorKey, cursor);
   const run = session.state.runs.find((entry) => entry.jobId === jobId);
   if (!run) return;
+  if (final && result.hasMore === false) delete run.statusDetail;
   if (Array.isArray(result.appendedLines)) {
     for (const line of result.appendedLines) if (typeof line === 'string') parseMetricsFromLogLine(formatJobLogLine(line), run);
   }
@@ -1227,8 +1241,8 @@ function connectSsh(session: SessionContext): Promise<void> {
     });
     try {
       const ping = await callAgent(session, 'ping');
-      if (ping.protocolVersion !== 3 || (session.state.connection.windowsWorkspace && ping.windowsWorkspace !== true)) {
-        throw new Error('Download and install the current GridHelm agent for your server.');
+      if (ping.protocolVersion !== CLUSTER_AGENT_PROTOCOL || (session.state.connection.windowsWorkspace && ping.windowsWorkspace !== true)) {
+        throw new Error(AGENT_UPGRADE_REQUIRED);
       }
       session.state.connection.agentPid = Number(ping.pid) || 0;
       session.state.connection.agentRamMb = Number(ping.ramMb) || 0;
@@ -1281,16 +1295,26 @@ async function pollSsh(session: SessionContext) {
         if (run.jobId !== session.focusedJobId) await refreshSshLog(session, run.jobId).catch(() => {});
       }
     }
-    if (session.visibleSseClients.size) {
-      const completed = session.sshFinalLogs?.entries().next().value;
-      if (completed && !session.sshLogsPending?.has(completed[1])) {
-        const [jobId, key] = completed;
-        session.sshFinalLogs?.delete(jobId);
+    if (session.visibleSseClients.size && session.sshFinalLogs) {
+      for (const [jobId, entry] of session.sshFinalLogs) {
+        const { key, failures, retryAt } = entry;
+        if (retryAt > Date.now() || session.sshLogsPending?.has(key)) continue;
+        session.sshFinalLogs.delete(jobId);
         const job = session.state.jobs.find((entry) => entry.id === jobId);
-        if (job && (job.recordKey ?? jobId + ':' + job.snapshotId) === key) {
-          const more = await refreshSshLog(session, jobId, true).catch(() => !session.state.connection.sshConnected);
-          if (more) session.sshFinalLogs?.set(jobId, key);
+        if (!job || (job.recordKey ?? jobId + ':' + job.snapshotId) !== key) continue;
+        try {
+          if (await refreshSshLog(session, jobId, true)) {
+            session.sshFinalLogs.set(jobId, { key, failures: 0, retryAt: 0 });
+          }
+        } catch {
+          const retry = retrySlurmLogRead(failures, Date.now());
+          if (retry) session.sshFinalLogs.set(jobId, { key, ...retry });
+          else {
+            const run = session.state.runs.find((entry) => entry.jobId === jobId && entry.recordKey === job.recordKey);
+            if (run) run.statusDetail = 'Final log read failed. Select this job again to retry or read the original log over SSH.';
+          }
         }
+        break;
       }
     }
     broadcastState(session);
@@ -1860,14 +1884,23 @@ post('/api/auth/login', async (req, res) => {
     void closeSshProcesses(session)?.catch(() => {});
     const msg = err instanceof Error ? err.message : 'Unable to connect via SSH';
     res.status(502).json({
-      error: `${msg}. Ensure key-based SSH access works to ${cleanUser}@${cleanHost} and the agent is installed at ${sshWorkspace.agentPath}.`,
+      error: msg === AGENT_UPGRADE_REQUIRED ? msg
+        : `${msg}. Ensure key-based SSH access works to ${cleanUser}@${cleanHost} and the agent is installed at ${sshWorkspace.agentPath}.`,
     });
   }
 });
 
-post('/api/auth/logout', (req, res) => {
-  const token = extractBearerToken(req);
-  if (token) destroySession(token);
+post('/api/auth/logout', async (req, res) => {
+  const session = getSessionFromReq(req);
+  if (session) {
+    try {
+      await session.mlflowTunnel?.close();
+    } catch {
+      res.status(503).json({ error: 'Could not confirm the MLflow port closed. Retry or stop the SSH master.' });
+      return;
+    }
+    destroySession(session.token);
+  }
   res.json({ ok: true });
 });
 
@@ -2865,10 +2898,12 @@ post('/api/cluster/reconnect', requireAuth, async (req, res) => {
         }
       }
       await connectSsh(session);
-    } catch {
+    } catch (error) {
       session.state.connection.sshConnected = false;
       broadcastState(session);
-      res.status(502).json({ error: 'SSH reconnect failed. Check the connection and agent setup, then try again.', state: session.state });
+      const message = error instanceof Error && error.message === AGENT_UPGRADE_REQUIRED
+        ? AGENT_UPGRADE_REQUIRED : 'SSH reconnect failed. Check the connection and agent setup, then try again.';
+      res.status(502).json({ error: message, state: session.state });
       return;
     }
   } else {
@@ -2981,7 +3016,12 @@ post('/api/cluster/presence', requireAuth, async (req, res) => {
       : panel === 'results' ? /^slurm-(\d+)$/.exec(target)?.[1] : undefined;
     callAgent(session, 'presence', { user: session.state.connection.user, panel, target }).catch(() => {});
     if (session.focusedJobId && session.visibleSseClients.size) {
-      void refreshSshLog(session).then(() => broadcastState(session)).catch(() => {});
+      const focusedJob = session.state.jobs.find((job) => job.id === session.focusedJobId);
+      if (focusedJob && ['COMPLETED', 'FAILED', 'CANCELLED'].includes(focusedJob.state)) {
+        queueFinalSshLog(session, focusedJob);
+      } else {
+        void refreshSshLog(session).then(() => broadcastState(session)).catch(() => {});
+      }
     }
   } else {
     updatePresenceFileLocal(session.state.connection.worktreePath, session.state.connection.user, panel, target);
@@ -3018,6 +3058,11 @@ async function startServer() {
         hmr: { server: httpServer },
       },
       appType: 'spa',
+    });
+    httpServer.prependListener('upgrade', (req, socket) => {
+      if (!req.headers.origin || !isLocalRequest(req.headers.host, req.headers.origin, req.headers['sec-fetch-site'], PORT)) {
+        socket.destroy();
+      }
     });
     app.use(vite.middlewares);
   } else {
