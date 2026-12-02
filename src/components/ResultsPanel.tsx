@@ -243,7 +243,7 @@ export function ResultsPanel({
           >
             <ExternalLink className="w-3.5 h-3.5" />
             <span>
-              {state.connection.mlflowTunnelOpen ? 'MLflow Tunnel Active (:5000)' : 'Open MLflow'}
+              {state.connection.mlflowTunnelOpen ? 'Disconnect MLflow' : 'Connect to MLflow'}
             </span>
           </button>
         </div>

@@ -33,6 +33,22 @@ interface JobsPanelProps {
 type JobFilter = 'all' | 'mine' | 'running' | 'queued' | 'failed' | 'unknown';
 type JobsSubView = 'queue' | 'gpus';
 type InspectorTab = 'logs' | 'script' | 'diagnose';
+const ansiColors = ['#94a3b8', '#f87171', '#4ade80', '#facc15', '#60a5fa', '#e879f9', '#22d3ee', '#f8fafc'];
+const sgr = /\x1b\[[\d;]*m/g;
+const plainLog = (line: string) => line.replace(sgr, '');
+
+function colorLog(line: string) {
+  let color: string | undefined;
+  return line.split(/(\x1b\[[\d;]*m)/).map((part, index) => {
+    if (index % 2 === 0) return color ? <span key={index} style={{ color }}>{part}</span> : part;
+    for (const code of part.slice(2, -1).split(';').map(Number)) {
+      if (code === 0 || code === 39) color = undefined;
+      else if (code >= 30 && code <= 37) color = ansiColors[code - 30];
+      else if (code >= 90 && code <= 97) color = ansiColors[code - 90];
+    }
+    return null;
+  });
+}
 
 function JobStateLabel({ state }: { state: JobState }) {
   if (state === 'RUNNING') {
@@ -86,7 +102,7 @@ function JobStateLabel({ state }: { state: JobState }) {
 function extractProgressFromLogs(job: SlurmJob) {
   if (job.progress) return job.progress;
   for (let i = job.logs.length - 1; i >= 0; i--) {
-    const line = job.logs[i];
+    const line = plainLog(job.logs[i]);
     const tqdmMatch = line.match(/(\d+)%\|[^|]*\|\s*(\d+)\/(\d+)\s*\[[^<]*<([^,\]]+)/);
     if (tqdmMatch) {
       return {
@@ -140,6 +156,7 @@ export function JobsPanel({
   const isCluster = state.connection.mode === 'ssh' && !windowsWorkspace;
   const queueHealth = state.connection.slurmQueue;
   const queueIsFresh = !isCluster || queueHealth?.status === 'fresh';
+  const [expandedArrays, setExpandedArrays] = useState<Set<string>>(() => new Set());
 
   const filteredJobs = useMemo(() => {
     return state.jobs.filter((j) => {
@@ -152,8 +169,29 @@ export function JobsPanel({
     });
   }, [state.jobs, filter, state.connection.user]);
 
+  const queueRows = useMemo(() => {
+    const groups = new Map<string, SlurmJob[]>();
+    for (const job of filteredJobs) {
+      const base = /^(\d+)_(?:\d+|\[[^\]]+\])$/.exec(job.id)?.[1];
+      const key = base ? 'array:' + base : job.id;
+      const group = groups.get(key);
+      if (group) group.push(job);
+      else groups.set(key, [job]);
+    }
+    return Array.from(groups, ([key, jobs]) => {
+      const expanded = expandedArrays.has(key);
+      return (expanded ? jobs : jobs.slice(0, 1)).map((job, index) => ({
+        job, key, expanded, summary: index === 0 && jobs.length > 1 ? jobs : undefined,
+      }));
+    }).flat();
+  }, [filteredJobs, expandedArrays]);
+
   const selectedJob =
     state.jobs.find((j) => j.id === selectedJobId) || filteredJobs[0] || state.jobs[0];
+  const selectedArray = selectedJob?.runnerType === 'slurm' && (
+    selectedJob.arrayJob || selectedJob.id.includes('_') ||
+    state.jobs.some((job) => job.id.startsWith(selectedJob.id + '_'))
+  );
 
   const detectedProgress = useMemo(
     () => (selectedJob ? extractProgressFromLogs(selectedJob) : null),
@@ -166,15 +204,16 @@ export function JobsPanel({
   const filteredLogs = useMemo(() => {
     if (!selectedJob) return [];
     const q = logSearch.trim().toLowerCase();
-    if (!q) return selectedJob.logs;
-    return selectedJob.logs.filter((line) => line.toLowerCase().includes(q));
+    const tail = selectedJob.logs.slice(-200);
+    if (!q) return tail;
+    return tail.filter((line) => plainLog(line).toLowerCase().includes(q));
   }, [selectedJob, logSearch]);
 
   useEffect(() => {
     if (inspectorTab === 'logs' && !logSearch) {
       logEndRef.current?.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
     }
-  }, [selectedJob?.logs.length, inspectorTab, logSearch]);
+  }, [selectedJob?.id, selectedJob?.logs.length, selectedJob?.logs.at(-1), inspectorTab, logSearch]);
 
   const runFailureHelper = async (customQuery?: string) => {
     if (!selectedJob) return;
@@ -400,15 +439,17 @@ export function JobsPanel({
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-slate-900/[0.05] dark:divide-white/[0.05] text-xs">
-                  {filteredJobs.map((job) => {
+                  {queueRows.map(({ job, key, expanded, summary }) => {
                     const selected = selectedJob?.id === job.id;
                     const rowProgress = extractProgressFromLogs(job);
+                    const collapsed = Boolean(summary && !expanded);
+                    const actionable = !collapsed && (!isCluster || /^\d+(?:_\d+)?$/.test(job.id));
                     const canRetry = job.user === state.connection.user &&
                       (job.retryable ?? (job.runnerType === 'local-process' && job.snapshotId.startsWith('snap-')));
                     return (
                       <tr
                         key={job.id}
-                        onClick={() => onSelectJob(job.id)}
+                        onClick={() => { if (!collapsed) onSelectJob(job.id); }}
                         className={`cursor-pointer transition-colors ${
                           selected
                             ? 'bg-blue-600/[0.06] dark:bg-blue-500/[0.10]'
@@ -416,7 +457,21 @@ export function JobsPanel({
                         }`}
                       >
                         <td className="py-2.5 px-4 font-mono font-semibold tabular-nums text-slate-900 dark:text-white">
-                          #{job.id}
+                          {summary && (
+                            <button type="button" aria-expanded={expanded} className="glass-btn px-2 py-1 text-[11px] mr-2"
+                              onClick={(event) => {
+                                event.stopPropagation();
+                                setExpandedArrays((current) => {
+                                  const next = new Set(current);
+                                  if (expanded) next.delete(key);
+                                  else next.add(key);
+                                  return next;
+                                });
+                              }}>
+                              #{key.slice(6)} · {summary.length} rows {expanded ? '−' : '+'}
+                            </button>
+                          )}
+                          {!collapsed && '#' + job.id}
                         </td>
                         <td className="py-2.5 px-3">
                           <div className="font-medium text-slate-900 dark:text-slate-100">
@@ -427,8 +482,10 @@ export function JobsPanel({
                           </div>
                         </td>
                         <td className="py-2.5 px-3 whitespace-nowrap">
-                          <JobStateLabel state={job.state} />
-                          {rowProgress && (
+                          {collapsed && summary ? Array.from(new Set(summary.map((entry) => entry.state))).map((status) => (
+                            <div key={status}><JobStateLabel state={status} /> · {summary.filter((entry) => entry.state === status).length}</div>
+                          )) : <JobStateLabel state={job.state} />}
+                          {!collapsed && rowProgress && (
                             <div className="text-[11px] text-slate-500 dark:text-slate-400 font-mono tabular-nums mt-0.5">
                               {rowProgress.label}
                             </div>
@@ -447,7 +504,13 @@ export function JobsPanel({
                           </button>
                         </td>
                         <td className="py-2.5 px-3 font-mono tabular-nums text-slate-700 dark:text-slate-300">
-                          {job.node} · {job.runnerType === 'local-process' ? 'CPU/Local' : `${job.gpus}x ${job.gpuType.split('-')[0]}`}
+                          {!collapsed && <div>{job.node}</div>}
+                          {!collapsed && <div className="flex flex-wrap gap-1">
+                            {(job.resourceLabels?.length ? job.resourceLabels : job.runnerType === 'local-process'
+                              ? ['CPU/Local'] : job.gpus ? [job.gpus + '× ' + job.gpuType.split('-')[0]] : []).map((label) => (
+                              <span key={label} className="rounded bg-slate-500/10 px-1.5 py-0.5 text-[11px]">{label}</span>
+                            ))}
+                          </div>}
                         </td>
                         <td className="py-2.5 px-3 text-right font-mono tabular-nums text-slate-700 dark:text-slate-300">
                           <div>{job.runtime}</div>
@@ -460,7 +523,7 @@ export function JobsPanel({
                           onClick={(e) => e.stopPropagation()}
                         >
                           <div className="inline-flex items-center gap-1.5">
-                            {queueIsFresh && (job.state === 'RUNNING' || job.state === 'PENDING') && (
+                            {actionable && queueIsFresh && (job.state === 'RUNNING' || job.state === 'PENDING') && (
                               <button
                                 type="button"
                                 onClick={() => onCancelJob(job)}
@@ -470,7 +533,7 @@ export function JobsPanel({
                                 <span>Cancel</span>
                               </button>
                             )}
-                            {canRetry && (
+                            {actionable && canRetry && (
                               <button
                                 type="button"
                                 onClick={() => onResubmitJob(job)}
@@ -480,13 +543,13 @@ export function JobsPanel({
                                 <span>Resubmit</span>
                               </button>
                             )}
-                            <button
+                            {actionable && <button
                               type="button"
                               onClick={() => onCloneJob(job)}
                               className="glass-btn px-2.5 py-1 text-[11px] cursor-pointer"
                             >
                               Clone
-                            </button>
+                            </button>}
                           </div>
                         </td>
                       </tr>
@@ -515,7 +578,7 @@ export function JobsPanel({
                   <span className="text-xs text-slate-500 dark:text-slate-400 font-mono">
                     {selectedJob.runnerType === 'local-process'
                       ? selectedJob.snapshotId
-                      : `${selectedJob.partition} · ${selectedJob.memoryGb}G RAM · ${selectedJob.snapshotId}`}
+                      : [selectedJob.partition, ...(selectedJob.resourceLabels ?? []), selectedJob.snapshotId].join(' · ')}
                   </span>
                 </div>
 
@@ -612,7 +675,12 @@ export function JobsPanel({
                 </div>
               )}
 
-              {inspectorTab === 'logs' && (
+              {inspectorTab === 'logs' && selectedArray && (
+                <p className="p-4 text-sm text-slate-600 dark:text-slate-300">
+                  View individual Slurm task logs over SSH. For jobs submitted through GridHelm, look in the run directory under .hub/runs/.
+                </p>
+              )}
+              {inspectorTab === 'logs' && !selectedArray && (
                 <div className="p-4 space-y-3">
                   <div className="relative max-w-xs">
                     <Search className="w-3.5 h-3.5 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
@@ -624,6 +692,15 @@ export function JobsPanel({
                       className="w-full pl-8 pr-3 py-1.5 text-xs rounded-lg bg-slate-900/[0.04] dark:bg-white/[0.05] border border-slate-900/[0.08] dark:border-white/[0.08] focus:outline-none focus:ring-2 focus:ring-blue-500/40"
                     />
                   </div>
+                  {selectedJob.logs.length > 0 && <button type="button" className="glass-btn px-2 py-1 text-xs"
+                    onClick={() => {
+                      const url = URL.createObjectURL(new Blob([selectedJob.logs.slice(-200).map(plainLog).join('\n')], { type: 'text/plain' }));
+                      const link = document.createElement('a');
+                      link.href = url;
+                      link.download = 'gridhelm-log-tail.txt';
+                      link.click();
+                      window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+                    }}>Download log tail</button>}
                   <div className="rounded-xl bg-slate-950 text-slate-200 p-3.5 font-mono text-xs leading-6 max-h-64 overflow-y-auto space-y-0.5 border border-slate-800">
                     {filteredLogs.map((line, i) => {
                       const isErr =
@@ -641,7 +718,7 @@ export function JobsPanel({
                               : 'text-slate-200'
                           }
                         >
-                          {line}
+                          <span className="whitespace-pre-wrap break-words">{colorLog(line)}</span>
                         </div>
                       );
                     })}

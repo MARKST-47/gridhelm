@@ -47,7 +47,7 @@ interface CodePanelProps {
 }
 
 type CodeViewMode = 'editor' | 'diff' | 'merge';
-export type EditorDraft = { content: string; mtimeMs: number };
+export type EditorDraft = { branch: string; content: string; mtimeMs: number };
 
 export async function readSyncText(file: Blob): Promise<string | null> {
   if (file.size > 2 * 1024 * 1024) return null;
@@ -112,7 +112,7 @@ export function CodePanel({
     setDrafts((current) => {
       const next = new Map(current);
       if (content === activeFile.content) next.delete(draftKey);
-      else next.set(draftKey, { content, mtimeMs: current.get(draftKey)?.mtimeMs ?? activeFile.modifiedAtMs });
+      else next.set(draftKey, { branch: state.currentBranch, content, mtimeMs: current.get(draftKey)?.mtimeMs ?? activeFile.modifiedAtMs });
       return next;
     });
   };

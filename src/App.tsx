@@ -1,17 +1,17 @@
 import { lazy, Suspense, useCallback, useEffect, useRef, useState } from 'react';
 import type { EditorDraft } from './components/CodePanel';
 import { AnimatePresence, motion } from 'motion/react';
-import type { ClusterState, EditMode, GitPushTarget, PanelId, SlurmJob } from './types/cluster';
+import type { ClusterState, ConnectionInfo, EditMode, GitPushTarget, PanelId, SlurmJob } from './types/cluster';
 import { LoginScreen } from './components/LoginScreen';
 import { TopBar } from './components/TopBar';
 import { Sidebar } from './components/Sidebar';
-import { SubmitJobModal } from './components/SubmitJobModal';
 
 const CodePanel = lazy(() => import('./components/CodePanel').then(({ CodePanel }) => ({ default: CodePanel })));
 const JobsPanel = lazy(() => import('./components/JobsPanel').then(({ JobsPanel }) => ({ default: JobsPanel })));
 const ResultsPanel = lazy(() => import('./components/ResultsPanel').then(({ ResultsPanel }) => ({ default: ResultsPanel })));
 const TeamPanel = lazy(() => import('./components/TeamPanel').then(({ TeamPanel }) => ({ default: TeamPanel })));
 const AgentModal = lazy(() => import('./components/AgentModal').then(({ AgentModal }) => ({ default: AgentModal })));
+const SubmitJobModal = lazy(() => import('./components/SubmitJobModal').then(({ SubmitJobModal }) => ({ default: SubmitJobModal })));
 
 interface ActionResult {
   ok: boolean;
@@ -37,6 +37,11 @@ export async function readActionResponse(response: Response): Promise<ActionResu
   return { ...data, ok: response.ok && data.ok === true, status: response.status };
 }
 
+export function draftWorkspaceKey(connection: ConnectionInfo) {
+  const { mode, user, host, sshPort, jumpHost, worktreePath } = connection;
+  return JSON.stringify([mode, user, worktreePath, host, sshPort ?? 22, jumpHost ?? '']);
+}
+
 export default function App() {
   const [authToken, setAuthToken] = useState<string | null>(null);
   const [state, setState] = useState<ClusterState | null>(null);
@@ -52,19 +57,25 @@ export default function App() {
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
   const [notificationsEnabled, setNotificationsEnabled] = useState(false);
   const [toast, setToast] = useState<string | null>(null);
+  const [visible, setVisible] = useState(() => document.visibilityState !== 'hidden');
+  const [streamInterrupted, setStreamInterrupted] = useState(false);
+  const [reconnecting, setReconnecting] = useState(false);
   const [theme, setTheme] = useState<'light' | 'dark'>(() =>
     document.documentElement.classList.contains('dark') ? 'dark' : 'light'
   );
 
   const prevJobStatesRef = useRef<Map<string, string>>(new Map());
   const toastTimerRef = useRef<number | null>(null);
+  const draftWorkspace = useRef<string | null>(null);
+  const inactiveDrafts = useRef(new Map<string, Map<string, EditorDraft>>());
+  const hasDrafts = drafts.size > 0 || inactiveDrafts.current.size > 0;
 
   useEffect(() => {
-    if (!drafts.size) return;
+    if (!hasDrafts) return;
     const warn = (event: BeforeUnloadEvent) => event.preventDefault();
     window.addEventListener('beforeunload', warn);
     return () => window.removeEventListener('beforeunload', warn);
-  }, [drafts.size]);
+  }, [hasDrafts]);
 
   const showToast = useCallback((msg: string) => {
     setToast(msg);
@@ -103,6 +114,12 @@ export default function App() {
   );
 
   useEffect(() => {
+    const updateVisibility = () => setVisible(document.visibilityState !== 'hidden');
+    document.addEventListener('visibilitychange', updateVisibility);
+    return () => document.removeEventListener('visibilitychange', updateVisibility);
+  }, []);
+
+  useEffect(() => {
     if (!authToken) return;
     const controller = new AbortController();
 
@@ -110,7 +127,7 @@ export default function App() {
       while (!controller.signal.aborted) {
         try {
           const res = await fetch('/api/cluster/events', {
-            headers: { Authorization: `Bearer ${authToken}` },
+            headers: { Authorization: `Bearer ${authToken}`, 'X-GridHelm-Visibility': visible ? 'visible' : 'hidden' },
             signal: controller.signal,
           });
           if (res.status === 401) {
@@ -119,6 +136,7 @@ export default function App() {
             return;
           }
           if (!res.ok || !res.body) throw new Error('Workspace event stream unavailable');
+          if (!controller.signal.aborted) setStreamInterrupted(false);
           const reader = res.body.getReader();
           const decoder = new TextDecoder();
           let buffer = '';
@@ -145,7 +163,10 @@ export default function App() {
         } catch {
           // Retry interrupted connections while this session is active.
         }
-        if (!controller.signal.aborted) await new Promise((resolve) => window.setTimeout(resolve, 1500));
+        if (!controller.signal.aborted) {
+          setStreamInterrupted(true);
+          await new Promise((resolve) => window.setTimeout(resolve, 1500));
+        }
       }
     }
 
@@ -153,7 +174,7 @@ export default function App() {
     return () => {
       controller.abort();
     };
-  }, [authToken, handleStateUpdate]);
+  }, [authToken, handleStateUpdate, visible]);
 
   const toggleTheme = () => {
     const next = theme === 'dark' ? 'light' : 'dark';
@@ -241,14 +262,16 @@ export default function App() {
   const handleDisconnect = async () => {
     if (drafts.size && !window.confirm('Discard unsaved drafts and disconnect?')) return;
     if (authToken) {
-      await fetch('/api/auth/logout', {
-        method: 'POST',
-        headers: { Authorization: `Bearer ${authToken}` },
-      }).catch(() => {});
+      const result = await postAction('/api/auth/logout');
+      if (!result.ok && result.status !== 401) {
+        showToast(result.error || 'Could not disconnect.');
+        return;
+      }
     }
     prevJobStatesRef.current.clear();
     setAuthToken(null);
     setState(null);
+    draftWorkspace.current = null;
     setDrafts(new Map());
     setCurrentDir('.');
     setSelectedJobId('');
@@ -292,7 +315,13 @@ export default function App() {
         onToggleTheme={toggleTheme}
         onAuthenticated={(token, initialState) => {
           prevJobStatesRef.current.clear();
-          setDrafts(new Map());
+          const workspace = draftWorkspaceKey(initialState.connection);
+          if (draftWorkspace.current !== workspace) {
+            if (draftWorkspace.current && drafts.size) inactiveDrafts.current.set(draftWorkspace.current, drafts);
+            setDrafts(inactiveDrafts.current.get(workspace) ?? new Map());
+            inactiveDrafts.current.delete(workspace);
+            draftWorkspace.current = workspace;
+          }
           setAuthToken(token);
           setState(initialState);
           setCurrentDir('.');
@@ -306,6 +335,28 @@ export default function App() {
   const pyScripts = state.entries
     .filter((e) => !e.isDir && e.name.endsWith('.py'))
     .map((e) => e.path);
+  const reconnect = async () => {
+    setReconnecting(true);
+    try {
+      const result = await postAction('/api/cluster/reconnect');
+      showToast(result.ok ? 'Workspace reconnected' : result.error || 'Could not reconnect. Check your network or VPN and try again.');
+    } finally {
+      setReconnecting(false);
+    }
+  };
+  const toggleMlflowTunnel = async () => {
+    const data = await postAction('/api/cluster/mlflow/tunnel');
+    if (!data.ok) {
+      showToast(data.error || 'Unable to open MLflow tunnel');
+      return;
+    }
+    showToast(data.state?.connection.mlflowTunnelOpen ? 'MLflow is ready' : 'MLflow tunnel closed');
+  };
+  const hasUnsavedChanges = Array.from(drafts.values()).some((draft) => draft.branch === state.currentBranch);
+  const hasWorkspaceChanges = state.dirtyPaths.length > 0 || state.conflictPaths.length > 0;
+  const snapshotStatus = hasUnsavedChanges ? 'Local Unsynced Changes' : state.editMode === 'local-sync'
+    ? 'Local Sync unverified' : hasWorkspaceChanges ? 'Synced (Uncommitted)'
+      : state.commits[0]?.shortHash ? 'Clean @ ' + state.commits[0].shortHash : 'No commit yet';
 
   return (
     <div className="min-h-screen flex flex-col bg-[#F6F7F9] dark:bg-[#0B0F17] text-slate-900 dark:text-slate-100 transition-colors duration-200">
@@ -324,22 +375,8 @@ export default function App() {
           state={state}
           theme={theme}
           onToggleTheme={toggleTheme}
-          onToggleMlflowTunnel={async () => {
-            const data = await postAction('/api/cluster/mlflow/tunnel');
-            if (!data.ok) {
-              showToast(data.error || 'Unable to open MLflow tunnel');
-              return;
-            }
-            showToast(
-              data.state?.connection?.mlflowTunnelOpen
-                ? 'MLflow is ready'
-                : 'MLflow tunnel closed'
-            );
-          }}
-          onRefreshConnection={async () => {
-            const result = await postAction('/api/cluster/reconnect');
-            showToast(result.ok ? 'Workspace & agent state refreshed' : result.error || 'Could not reconnect');
-          }}
+          onToggleMlflowTunnel={toggleMlflowTunnel}
+          onRefreshConnection={reconnect}
           onDisconnect={handleDisconnect}
           onOpenAgentModal={() => setAgentModalOpen(true)}
           onSelectPanel={handleSelectPanel}
@@ -348,6 +385,14 @@ export default function App() {
         />
 
         <main className="flex-1 min-w-0 p-4 sm:p-6 max-w-[1440px] mx-auto w-full">
+          {(streamInterrupted || (state.connection.mode === 'ssh' && !state.connection.sshConnected)) && (
+            <div role="status" className="mb-4 flex flex-wrap items-center gap-3 rounded-lg bg-amber-500/10 px-3 py-2 text-sm">
+              <span>Workspace connection interrupted. Open drafts and the last queue are still available.</span>
+              <button type="button" className="glass-btn px-2 py-1 text-xs" onClick={reconnect} disabled={reconnecting}>
+                {reconnecting ? 'Reconnecting…' : 'Reconnect'}
+              </button>
+            </div>
+          )}
           <Suspense fallback={<p role="status" className="text-sm text-slate-500 dark:text-slate-400">Loading workspace…</p>}>
           <AnimatePresence mode="wait">
             <motion.div
@@ -503,18 +548,7 @@ export default function App() {
                       return false;
                     }
                   }}
-                  onToggleMlflowTunnel={async () => {
-                    const data = await postAction('/api/cluster/mlflow/tunnel');
-                    if (!data.ok) {
-                      showToast(data.error || 'Unable to open MLflow tunnel');
-                      return;
-                    }
-                    showToast(
-                      data.state?.connection?.mlflowTunnelOpen
-                        ? 'MLflow is ready'
-                        : 'MLflow tunnel closed'
-                    );
-                  }}
+                  onToggleMlflowTunnel={toggleMlflowTunnel}
                   onJumpToJob={(jobId) => {
                     setSelectedJobId(jobId);
                     setActivePanel('jobs');
@@ -535,7 +569,6 @@ export default function App() {
                     if (panel === 'jobs' && targetId) setSelectedJobId(targetId);
                     if (panel === 'results' && targetId) setSelectedRunId(targetId);
                   }}
-                  onOpenAgentModal={() => setAgentModalOpen(true)}
                 />
               )}
             </motion.div>
@@ -544,15 +577,15 @@ export default function App() {
         </main>
       </div>
 
-      {/* Submit Job Modal */}
+      {submitModalOpen && <Suspense fallback={null}>
       <SubmitJobModal
-        key={`${submitModalOpen}-${cloneSourceJob?.id ?? 'new'}`}
-        open={submitModalOpen}
+        key={cloneSourceJob?.id ?? 'new'}
         localRun={state.connection.mode === 'local'}
         presets={state.presets}
         scripts={pyScripts.length > 0 ? pyScripts : ['train.py']}
         currentBranch={state.currentBranch}
-        dirtyCount={state.dirtyPaths.length}
+        snapshotStatus={snapshotStatus}
+        hasUnsavedChanges={hasUnsavedChanges}
         initialClone={cloneSourceJob}
         onClose={() => setSubmitModalOpen(false)}
         onSavePreset={async (preset) => {
@@ -568,13 +601,15 @@ export default function App() {
           } else if (!data.ok) {
             showToast(data.error || 'Job submission failed');
           }
+          return data.ok;
         }}
       />
+      </Suspense>}
 
       {/* Cluster Agent Script Modal */}
       {agentModalOpen && (
         <Suspense fallback={<p role="status" className="fixed bottom-5 right-5">Loading cluster agent…</p>}>
-          <AgentModal open host={state.connection.host} user={state.connection.user}
+          <AgentModal host={state.connection.host} user={state.connection.user}
             sshPort={state.connection.sshPort} jumpHost={state.connection.jumpHost}
             windowsWorkspace={state.connection.windowsWorkspace} onClose={() => setAgentModalOpen(false)} />
         </Suspense>

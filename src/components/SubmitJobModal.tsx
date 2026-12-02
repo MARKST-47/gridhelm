@@ -1,15 +1,15 @@
 import { useEffect, useState } from 'react';
-import { motion, AnimatePresence } from 'motion/react';
+import { motion } from 'motion/react';
 import { BookmarkPlus, Play, ShieldCheck, X } from 'lucide-react';
 import type { JobPreset, SlurmJob } from '../types/cluster';
 import { makeSlurmScript, parseJobRequest } from '../../slurm';
 
 interface SubmitJobModalProps {
-  open: boolean;
   presets: JobPreset[];
   scripts: string[];
   currentBranch: string;
-  dirtyCount: number;
+  snapshotStatus: string;
+  hasUnsavedChanges: boolean;
   initialClone?: SlurmJob | null;
   localRun: boolean;
   onClose: () => void;
@@ -22,15 +22,15 @@ interface SubmitJobModalProps {
     memoryGb: number;
     timeLimit: string;
     customSlurm?: string;
-  }) => Promise<void>;
+  }) => Promise<boolean>;
 }
 
 export function SubmitJobModal({
-  open,
   presets,
   scripts,
   currentBranch,
-  dirtyCount,
+  snapshotStatus,
+  hasUnsavedChanges,
   initialClone,
   localRun,
   onClose,
@@ -85,10 +85,10 @@ export function SubmitJobModal({
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!name.trim() || !script.trim()) return;
+    if (!name.trim() || !script.trim() || hasUnsavedChanges) return;
     setSubmitting(true);
     try {
-      await onSubmit({
+      const submitted = await onSubmit({
         name: name.trim(),
         script: script.trim(),
         partition: localRun ? 'local' : partition,
@@ -97,20 +97,17 @@ export function SubmitJobModal({
         timeLimit: localRun ? '04:00:00' : timeLimit,
         customSlurm: !localRun && scriptEditedManually ? customSlurm : undefined,
       });
-      onClose();
+      if (submitted) onClose();
     } finally {
       setSubmitting(false);
     }
   };
 
   return (
-    <AnimatePresence>
-      {open && (
         <div className="fixed inset-0 z-50 flex items-center justify-center p-4">
           <motion.div
             initial={{ opacity: 0 }}
             animate={{ opacity: 1 }}
-            exit={{ opacity: 0 }}
             transition={{ duration: 0.16 }}
             onClick={onClose}
             className="fixed inset-0 bg-slate-950/45 backdrop-blur-sm"
@@ -118,7 +115,6 @@ export function SubmitJobModal({
           <motion.div
             initial={{ opacity: 0, scale: 0.97, y: 8 }}
             animate={{ opacity: 1, scale: 1, y: 0 }}
-            exit={{ opacity: 0, scale: 0.97, y: 8 }}
             transition={{ duration: 0.2, ease: [0.16, 1, 0.3, 1] }}
             className="relative z-10 w-full max-w-2xl glass-surface rounded-2xl overflow-hidden"
           >
@@ -128,7 +124,7 @@ export function SubmitJobModal({
                   {localRun ? 'Run Local Python Job' : 'Submit Slurm Job'}
                 </h2>
                 <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
-                  Branch {currentBranch} · {dirtyCount > 0 ? `${dirtyCount} uncommitted edits will be frozen into snapshot` : 'Clean HEAD snapshot'}
+                  Branch {currentBranch}
                 </p>
               </div>
               <button type="button" onClick={onClose} className="glass-btn p-2 cursor-pointer" aria-label="Close modal">
@@ -282,15 +278,18 @@ export function SubmitJobModal({
               <div className="flex flex-wrap items-center justify-between gap-3 pt-2 border-t border-slate-900/[0.08] dark:border-white/[0.08]">
                 <div className="flex items-center gap-2 text-xs text-slate-500 dark:text-slate-400">
                   <ShieldCheck className="w-4 h-4 text-emerald-600 dark:text-emerald-400 shrink-0" />
-                  <span>Auto-creates immutable code snapshot &amp; MLflow job tags</span>
+                  <span>Snapshots files saved in this workspace</span>
                 </div>
                 <div className="flex items-center gap-2">
+                  <span className="rounded-md bg-slate-500/10 px-2 py-1 text-xs" title="Only files saved in this workspace are included in the snapshot.">
+                    {snapshotStatus}
+                  </span>
                   <button type="button" onClick={onClose} className="glass-btn px-4 py-2 text-xs cursor-pointer">
                     Cancel
                   </button>
                   <button
                     type="submit"
-                    disabled={submitting}
+                    disabled={submitting || hasUnsavedChanges}
                     className="glass-btn-primary px-4 py-2 text-xs cursor-pointer disabled:opacity-60"
                   >
                     <Play className="w-3.5 h-3.5 fill-current" />
@@ -301,7 +300,5 @@ export function SubmitJobModal({
             </form>
           </motion.div>
         </div>
-      )}
-    </AnimatePresence>
   );
 }

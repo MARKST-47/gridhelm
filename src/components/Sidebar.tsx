@@ -137,7 +137,7 @@ export function Sidebar({
               }`}
             >
               <ExternalLink className="w-3.5 h-3.5" />
-              <span>{connection.mlflowTunnelOpen ? 'Close MLflow Tunnel' : 'Open MLflow'}</span>
+              <span>{connection.mlflowTunnelOpen ? 'Disconnect MLflow' : 'Connect to MLflow'}</span>
             </button>
             {connection.mlflowTunnelOpen && (
               <a
@@ -210,14 +210,14 @@ export function Sidebar({
 
       {/* Footer Utilities */}
       <div className="pt-4 mt-4 border-t border-slate-900/[0.08] dark:border-white/[0.08] space-y-2">
-        <button
+        {connection.mode === 'ssh' && <button
           type="button"
           onClick={onOpenAgentModal}
           className="w-full glass-btn py-2 px-3 text-xs justify-start cursor-pointer"
         >
           <Terminal className="w-3.5 h-3.5 text-slate-500 dark:text-slate-400" />
-          <span>Cluster Agent (Python)</span>
-        </button>
+          <span>SSH agent setup</span>
+        </button>}
 
         <div className="flex items-center p-1 rounded-lg bg-slate-900/[0.05] dark:bg-white/[0.05]">
           <button

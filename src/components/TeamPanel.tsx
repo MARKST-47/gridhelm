@@ -1,11 +1,10 @@
-import { ArrowUpRight, Download, FolderGit2, Shield, Terminal } from 'lucide-react';
+import { ArrowUpRight } from 'lucide-react';
 import type { ClusterState, PanelId } from '../types/cluster';
 import { Avatar } from './Avatar';
 
 interface TeamPanelProps {
   state: ClusterState;
   onNavigateTarget: (panel: PanelId, targetId?: string) => void;
-  onOpenAgentModal: () => void;
 }
 
 function getPresenceState(updatedAtMs: number): { label: string; isActive: boolean } {
@@ -30,7 +29,7 @@ function getPresenceState(updatedAtMs: number): { label: string; isActive: boole
   };
 }
 
-export function TeamPanel({ state, onNavigateTarget, onOpenAgentModal }: TeamPanelProps) {
+export function TeamPanel({ state, onNavigateTarget }: TeamPanelProps) {
   const activeCount = state.team.filter((m) => Date.now() - m.updatedAtMs < 120_000).length;
 
   return (
@@ -113,9 +112,9 @@ export function TeamPanel({ state, onNavigateTarget, onOpenAgentModal }: TeamPan
         )}
       </div>
 
-      {/* Activity Feed + Lightweight Cluster Agent Card */}
+      {/* Activity Feed */}
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-4 items-stretch">
-        <div className="lg:col-span-7 glass-surface rounded-xl p-4 space-y-3">
+        <div className="lg:col-span-12 glass-surface rounded-xl p-4 space-y-3">
           <h3 className="font-display text-sm font-semibold text-slate-950 dark:text-white">
             Team Activity Feed (.hub/activity.jsonl)
           </h3>
@@ -146,62 +145,6 @@ export function TeamPanel({ state, onNavigateTarget, onOpenAgentModal }: TeamPan
           </div>
         </div>
 
-        <div className="lg:col-span-5 glass-surface rounded-xl p-4 flex flex-col justify-between space-y-4">
-          <div className="space-y-3">
-            <h3 className="font-display text-sm font-semibold text-slate-950 dark:text-white">
-              Lightweight Agent &amp; Cluster Etiquette
-            </h3>
-            <p className="text-xs leading-relaxed text-slate-600 dark:text-slate-300">
-              GridHelm keeps a single reused connection to your workspace or zero-dependency Python 3 agent on the cluster login node. Jobs are owned by SLURM (or the local runner), so disconnecting never kills running work.
-            </p>
-
-            <div className="space-y-2 pt-2 border-t border-slate-900/[0.06] dark:border-white/[0.06] text-xs">
-              <div className="flex items-center justify-between">
-                <span className="text-slate-500 dark:text-slate-400 flex items-center gap-1.5">
-                  <Terminal className="w-3.5 h-3.5" /> Agent Footprint
-                </span>
-                <span className="font-mono tabular-nums text-slate-800 dark:text-slate-200">
-                  {state.connection.agentRamMb} MB RAM · PID {state.connection.agentPid}
-                </span>
-              </div>
-              <div className="flex items-center justify-between">
-                <span className="text-slate-500 dark:text-slate-400 flex items-center gap-1.5">
-                  <FolderGit2 className="w-3.5 h-3.5" /> Scheduler
-                </span>
-                <span className="font-mono text-slate-800 dark:text-slate-200">
-                  {state.connection.slurmVersion}
-                </span>
-              </div>
-              <div className="flex items-center justify-between">
-                <span className="text-slate-500 dark:text-slate-400 flex items-center gap-1.5">
-                  <Shield className="w-3.5 h-3.5" /> Authentication
-                </span>
-                <span className="font-mono text-slate-800 dark:text-slate-200">
-                  {state.connection.mode === 'ssh' ? 'SSH Keys + Jump Host' : 'Local Session Token'}
-                </span>
-              </div>
-            </div>
-          </div>
-
-          <div className="flex flex-wrap gap-2 pt-2">
-            <button
-              type="button"
-              onClick={onOpenAgentModal}
-              className="glass-btn px-3 py-2 text-xs cursor-pointer"
-            >
-              <Terminal className="w-3.5 h-3.5" />
-              <span>Inspect cluster_agent.py</span>
-            </button>
-            <a
-              href="/api/cluster/agent.py"
-              download="cluster_agent.py"
-              className="glass-btn-primary px-3 py-2 text-xs"
-            >
-              <Download className="w-3.5 h-3.5" />
-              <span>Download Agent</span>
-            </a>
-          </div>
-        </div>
       </div>
     </div>
   );
