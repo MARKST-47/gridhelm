@@ -23,7 +23,9 @@ experiment runs.
    bun run dev
    ```
 
-3. Leave Terminal running and open [http://127.0.0.1:3000](http://127.0.0.1:3000).
+3. Leave Terminal running and open the full GridHelm link it prints. The link
+   lets your browser sign in without a separate password. Use the new link
+   each time you restart GridHelm and keep it private.
 
 ## Choose where your project lives
 
@@ -50,7 +52,7 @@ experiment runs.
    **Linux server**
 
    ```sh
-   ssh -o BatchMode=yes "$target" python3 --version
+   ssh -o BatchMode=yes -o StrictHostKeyChecking=yes "$target" python3 --version
    ssh "$target" 'mkdir -p ~/bin'
    scp ~/Downloads/cluster_agent.py "${target}:bin/cluster_agent.py"
    ```
@@ -58,15 +60,17 @@ experiment runs.
    **Windows server**
 
    ```sh
-   ssh -o BatchMode=yes "$target" python --version
+   ssh -o BatchMode=yes -o StrictHostKeyChecking=yes "$target" python --version
    scp ~/Downloads/cluster_agent.py "${target}:cluster_agent.py"
    ```
 
    The version check must work without a password or MFA prompt. If it
-   fails, check your SSH key and that you trust the server's host key. If
+   fails on a first connection, run `ssh "$target"` and verify the host-key
+   fingerprint with your server administrator before accepting it. If
    you use a custom port, use `ssh -p` and `scp -P`. For a jump host,
    use `-J` with both commands. Enter the same settings in GridHelm's
-   **Jump host / Port** section.
+   **Jump host / Port** section. Verify the jump host’s key too and keep
+   host-key checking enabled for that host in your SSH configuration.
 
 3. In GridHelm, enter the same address as **SSH Target** and the full project
    folder on the server as **Worktree Path**. To find the path, SSH in, go to
