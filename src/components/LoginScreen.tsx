@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import { motion } from 'motion/react';
 import { ArrowRight, ChevronDown, ChevronUp, Download, FolderGit2, Moon, Server, Sun } from 'lucide-react';
 import type { ClusterConnectionMode, ClusterState } from '../types/cluster';
@@ -10,6 +10,17 @@ interface LoginScreenProps {
 }
 
 export function LoginScreen({ theme, onToggleTheme, onAuthenticated }: LoginScreenProps) {
+  const [launchKey] = useState(() => {
+    if (typeof window === 'undefined') return '';
+    const key = new URLSearchParams(window.location.hash.slice(1)).get('key');
+    if (key) return key;
+    try { return sessionStorage.getItem('gridhelm-launch-key') || ''; } catch { return ''; }
+  });
+  useEffect(() => {
+    if (!launchKey || !window.location.hash.startsWith('#key=')) return;
+    try { sessionStorage.setItem('gridhelm-launch-key', launchKey); } catch {}
+    window.history.replaceState(null, '', window.location.pathname + window.location.search);
+  }, [launchKey]);
   const [mode, setMode] = useState<ClusterConnectionMode>('ssh');
   const [sshTarget, setSshTarget] = useState('');
   const [localUser, setLocalUser] = useState('');
@@ -28,6 +39,10 @@ export function LoginScreen({ theme, onToggleTheme, onAuthenticated }: LoginScre
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (!launchKey) {
+      setError('Open the GridHelm link printed in your terminal, then try again.');
+      return;
+    }
     setError(null);
 
     let payload: Record<string, unknown>;
@@ -68,7 +83,7 @@ export function LoginScreen({ theme, onToggleTheme, onAuthenticated }: LoginScre
     try {
       const res = await fetch('/api/auth/login', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: { 'Content-Type': 'application/json', 'X-GridHelm-Launch-Key': launchKey },
         body: JSON.stringify(payload),
       });
       const data = await res.json();
@@ -113,7 +128,7 @@ export function LoginScreen({ theme, onToggleTheme, onAuthenticated }: LoginScre
               Connect Workspace
             </h1>
             <p className="text-xs text-slate-500 dark:text-slate-400 mt-1">
-              Sign in over SSH or open a local repository folder.
+              {launchKey ? 'Sign in over SSH or open a local repository folder.' : 'Open the full GridHelm link printed in your terminal to connect.'}
             </p>
           </div>
 
@@ -280,7 +295,7 @@ export function LoginScreen({ theme, onToggleTheme, onAuthenticated }: LoginScre
 
             <button
               type="submit"
-              disabled={loading}
+              disabled={loading || !launchKey}
               className="w-full glass-btn-primary py-2.5 px-4 text-sm cursor-pointer disabled:opacity-60"
             >
               <span>{loading ? 'Connecting...' : 'Connect'}</span>

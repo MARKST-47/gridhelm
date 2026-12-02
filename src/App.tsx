@@ -332,13 +332,13 @@ export default function App() {
             }
             showToast(
               data.state?.connection?.mlflowTunnelOpen
-                ? 'MLflow port-forward active on http://127.0.0.1:5000'
+                ? 'MLflow is ready'
                 : 'MLflow tunnel closed'
             );
           }}
           onRefreshConnection={async () => {
-            await postAction('/api/cluster/reconnect');
-            showToast('Workspace & agent state refreshed');
+            const result = await postAction('/api/cluster/reconnect');
+            showToast(result.ok ? 'Workspace & agent state refreshed' : result.error || 'Could not reconnect');
           }}
           onDisconnect={handleDisconnect}
           onOpenAgentModal={() => setAgentModalOpen(true)}
@@ -511,7 +511,7 @@ export default function App() {
                     }
                     showToast(
                       data.state?.connection?.mlflowTunnelOpen
-                        ? 'MLflow port-forward active on http://127.0.0.1:5000'
+                        ? 'MLflow is ready'
                         : 'MLflow tunnel closed'
                     );
                   }}

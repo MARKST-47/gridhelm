@@ -126,7 +126,7 @@ export function Sidebar({
             <div className="flex items-center justify-between text-xs">
               <span className="font-medium text-slate-800 dark:text-slate-200">MLflow UI</span>
               <span className="font-mono text-[11px] text-slate-500 dark:text-slate-400 tabular-nums">
-                {connection.mlflowTunnelOpen ? 'Port 5000 Open' : 'Idle'}
+                {connection.mlflowTunnelOpen ? 'Ready' : 'Idle'}
               </span>
             </div>
             <button
