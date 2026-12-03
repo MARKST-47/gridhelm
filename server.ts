@@ -8,13 +8,13 @@ import { execFile, spawn, type ChildProcess, type ChildProcessWithoutNullStreams
 import { promisify } from 'util';
 import { pathToFileURL } from 'node:url';
 import dotenv from 'dotenv';
-import { isLocalRequest, resolveWorkspacePath, validateWorkspacePath } from './workspaceSecurity.ts';
+import { isLocalRequest, resolveLocalWorkspaceRoot, resolveWorkspacePath, validateWorkspacePath } from './workspaceSecurity.ts';
 import { CommitBranchChanged, CommitError, CommitInterrupted, commitReviewedPaths, isProtectedGitPath, readGitChanges } from './gitWorkspace.ts';
 import { copyLocalSnapshot, enforceLocalSnapshotBudget, localGitSnapshotCandidates, prepareLocalSnapshot, removeLocalCopy } from './localSnapshot.ts';
 import { makeSlurmScript, parseJobRequest } from './slurm.ts';
 import { matchesSlurmAction, observeSlurmQueue, reconcileSlurmState, retrySlurmLogRead, sameSlurmRecord, schedulerState, slurmResourceLabels } from './slurmStatus.ts';
 import { CLUSTER_AGENT_PROTOCOL, CLUSTER_AGENT_PY } from './src/data/agentScript.ts';
-import { parseSshWorkspace } from './sshWorkspace.ts';
+import { parseSshWorkspace, sshAgentUnavailable, sshConnectionMessage } from './sshWorkspace.ts';
 import { isMlflowReady, startMlflowTunnel } from './sshTunnel.ts';
 import type {
   ActivityEvent,
@@ -84,8 +84,7 @@ const SAFE_USER_RE = /^[a-zA-Z0-9_][a-zA-Z0-9._-]*$/;
 const SAFE_JUMP_RE = /^[a-zA-Z0-9_][a-zA-Z0-9._@-]*$/;
 const SAFE_BRANCH_RE = /^[a-zA-Z0-9_][a-zA-Z0-9._/-]*$/;
 
-const BLOCKED_LOCAL_PREFIXES = [
-  '/',
+const BLOCKED_LOCAL_PREFIXES = new Set([
   '/bin',
   '/boot',
   '/dev',
@@ -98,7 +97,10 @@ const BLOCKED_LOCAL_PREFIXES = [
   '/sys',
   '/usr',
   '/var/run',
-];
+].flatMap((directory) => {
+  const absolute = path.resolve(directory);
+  try { return [absolute, fs.realpathSync.native(absolute)]; } catch { return [absolute]; }
+}));
 
 const IGNORED_DIRS = new Set(['.git', '__pycache__', 'checkpoints', '.venv', '.hub', 'node_modules']);
 
@@ -239,14 +241,11 @@ function detectLanguage(filePath: string): WorkspaceFile['language'] {
   return 'text';
 }
 
-const resolveSafeWorkspacePath = resolveWorkspacePath;
-
 function isAllowedLocalRoot(absPath: string): boolean {
   const normalized = path.resolve(absPath);
   if (normalized === path.parse(normalized).root) return false;
   for (const blocked of BLOCKED_LOCAL_PREFIXES) {
-    if (blocked === '/' && normalized === '/') return false;
-    if (blocked !== '/' && (normalized === blocked || normalized.startsWith(blocked + path.sep))) {
+    if (normalized === blocked || normalized.startsWith(blocked + path.sep)) {
       return false;
     }
   }
@@ -474,9 +473,8 @@ function appendActivityLocal(session: SessionContext, actor: string, action: str
 function updatePresenceFileLocal(rootDir: string, user: string, panel: PanelId, target: string) {
   const hub = getHubDir(rootDir);
   fs.mkdirSync(hub, { recursive: true });
-  const safeUser = user;
   const entry: TeamMember = {
-    id: safeUser.toLowerCase(),
+    id: user.toLowerCase(),
     name: user,
     role: 'Cluster Researcher',
     worktree: rootDir,
@@ -484,7 +482,7 @@ function updatePresenceFileLocal(rootDir: string, user: string, panel: PanelId, 
     currentPanel: panel,
     viewingTarget: target,
   };
-  writeJsonSafe(hubFile(rootDir, 'presence_' + safeUser + '.json'), entry);
+  writeJsonSafe(hubFile(rootDir, 'presence_' + user + '.json'), entry);
 }
 
 function loadLocalPresence(rootDir: string): TeamMember[] {
@@ -708,7 +706,7 @@ async function localPushTarget(rootDir: string): Promise<GitPushTarget> {
 }
 
 function listLocalFolder(rootDir: string, relDir = '.'): FolderEntry[] {
-  const target = resolveSafeWorkspacePath(rootDir, relDir);
+  const target = resolveWorkspacePath(rootDir, relDir);
   if (!fs.existsSync(target)) return [];
   const dirents = fs.readdirSync(target, { withFileTypes: true });
   const entries: FolderEntry[] = [];
@@ -739,7 +737,7 @@ async function readLocalWorkspaceFile(
   user: string,
   notesByPath = readJsonSafe<Record<string, FileNote[]>>(hubFile(rootDir, 'notes.json'), {})
 ): Promise<WorkspaceFile> {
-  const target = resolveSafeWorkspacePath(rootDir, relPath);
+  const target = resolveWorkspacePath(rootDir, relPath);
   const stat = fs.statSync(target);
   const content = readEditorText(target);
   if (content === undefined) throw new Error('Only regular files up to 2 MB can be opened in the editor');
@@ -1191,38 +1189,52 @@ function connectSsh(session: SessionContext): Promise<void> {
   if (session.connectionPending) return session.connectionPending;
   if (session.sshProcess && session.state.connection.sshConnected) return Promise.resolve();
   session.connectionPending = (async () => {
+    delete session.state.connection.sshError;
     if (!session.sshArgs) throw new Error('SSH connection settings are unavailable');
     const reuseMaster = process.env.GRIDHELM_SSH_REUSE_MASTER === '1';
     const [target] = session.sshArgs.slice(-2);
     if (reuseMaster) {
       const options = await runExec('ssh', [...session.sshArgs.slice(0, -2), '-G', target], process.cwd());
       const socket = /^controlpath (.+)$/m.exec(options.stdout)?.[1]?.trimEnd();
-      if (!options.ok || !socket || socket === 'none') throw new Error('Set a ControlPath for this SSH target in your OpenSSH config.');
+      if (!options.ok || !socket || socket === 'none') {
+        session.state.connection.sshError = 'Set a ControlPath for this SSH target in your OpenSSH config.';
+        throw new Error(session.state.connection.sshError);
+      }
       const checked = await runExec('ssh', ['-F', 'none', '-S', socket, '-O', 'check', target], process.cwd());
-      if (!checked.ok) throw new Error('Start the SSH master in your terminal, complete sign-in, and reconnect GridHelm.');
+      if (!checked.ok) {
+        session.state.connection.sshError = 'Start the SSH master in your terminal, complete sign-in, and reconnect GridHelm.';
+        throw new Error(session.state.connection.sshError);
+      }
       session.sshMasterSocket = socket;
     }
     const child = spawn('ssh', [
       '-S', session.sshMasterSocket ?? 'none', '-o', 'ControlMaster=no', '-o', 'ClearAllForwardings=yes', ...session.sshArgs,
     ], { shell: false });
     session.sshProcess = child;
-    const disconnected = () => {
+    let wasConnected = false;
+    let stderr = '';
+    const disconnected = (message: string) => {
       if (session.sshProcess !== child) return;
       void closeSshProcesses(session)?.catch(() => {});
       session.state.connection.sshConnected = false;
       session.state.connection.slurmQueue = observeSlurmQueue(session.state.connection.slurmQueue, false, Date.now());
-      session.state.connection.sshError = 'SSH connection interrupted. Reconnect to resume cluster updates.';
+      session.state.connection.sshError = message;
       broadcastState(session);
     };
-    child.on('error', disconnected);
-    child.stdin.on('error', disconnected);
-    child.on('exit', disconnected);
-    child.stderr.resume();
+    child.on('error', (error: NodeJS.ErrnoException) => disconnected(error.code === 'ENOENT'
+      ? 'OpenSSH was not found. Install the SSH client and try again.' : sshAgentUnavailable));
+    child.stdin.on('error', (error: NodeJS.ErrnoException) => {
+      if (error.code !== 'EPIPE') disconnected(sshConnectionMessage(stderr, wasConnected));
+    });
+    child.on('close', () => disconnected(sshConnectionMessage(stderr, wasConnected)));
+    child.stderr.setEncoding('utf8').on('data', (chunk: string) => {
+      stderr = (stderr + chunk).slice(-8192);
+    });
     child.stdout.setEncoding('utf8').on('data', (chunk: string) => {
       if (session.sshProcess !== child) return;
       session.sshBuffer += chunk;
       if (session.sshBuffer.length > 16 * 1024 * 1024) {
-        disconnected();
+        disconnected('The SSH agent response was too large. Reconnect to resume cluster updates.');
         return;
       }
       const lines = session.sshBuffer.split('\n');
@@ -1242,6 +1254,7 @@ function connectSsh(session: SessionContext): Promise<void> {
     try {
       const ping = await callAgent(session, 'ping');
       if (ping.protocolVersion !== CLUSTER_AGENT_PROTOCOL || (session.state.connection.windowsWorkspace && ping.windowsWorkspace !== true)) {
+        disconnected(AGENT_UPGRADE_REQUIRED);
         throw new Error(AGENT_UPGRADE_REQUIRED);
       }
       session.state.connection.agentPid = Number(ping.pid) || 0;
@@ -1250,13 +1263,15 @@ function connectSsh(session: SessionContext): Promise<void> {
       session.state.connection.slurmVersion = String(ping.slurmVersion || 'slurm');
       await callAgent(session, 'presence', { user: session.state.connection.user, panel: 'code', target: 'Workspace root' }).catch(() => {});
       await refreshSshState(session);
+      if (session.sshProcess !== child) throw new Error(sshAgentUnavailable);
+      wasConnected = true;
       session.state.connection.sshConnected = true;
       delete session.state.connection.sshError;
       session.nextQueueRefresh = 0;
       session.nextWorkspaceRefresh = Date.now() + 15000;
-    } catch (error) {
-      disconnected();
-      throw error;
+    } catch {
+      disconnected(sshConnectionMessage(stderr));
+      throw new Error(session.state.connection.sshError || sshAgentUnavailable);
     }
   })().finally(() => { session.connectionPending = undefined; });
   return session.connectionPending;
@@ -1525,7 +1540,7 @@ function launchLocalSubprocessJob(session: SessionContext, job: SlurmJob, snapDi
   try {
     pruneLocalWorkingCopies(rootDir, job.user);
     runDirectory = createLocalRunDirectory(rootDir, snapDir);
-    scriptAbs = resolveSafeWorkspacePath(runDirectory, job.script);
+    scriptAbs = resolveWorkspacePath(runDirectory, job.script);
     if (!fs.statSync(scriptAbs).isFile()) throw new Error('The snapshot entrypoint is not a regular file.');
   } catch (error) {
     finish(null, null, error instanceof Error ? error.message : 'Could not prepare the job working copy.');
@@ -1794,26 +1809,27 @@ post('/api/auth/login', async (req, res) => {
     }
     if (!fs.existsSync(absRoot)) {
       if (!initIfEmpty) {
-        res.status(404).json({ error: `Directory "${absRoot}" does not exist. Enable "Initialize Git & .hub/ if empty" to create it.` });
+        res.status(404).json({ error: 'The workspace folder does not exist. Enable initialization to create it.' });
         return;
       }
     }
     try {
-      if (fs.existsSync(absRoot) && !isAllowedLocalRoot(fs.realpathSync.native(absRoot))) {
+      const workspaceRoot = resolveLocalWorkspaceRoot(absRoot);
+      if (!isAllowedLocalRoot(workspaceRoot)) {
         res.status(400).json({ error: 'System root directories cannot be used as a workspace.' });
         return;
       }
       if (initIfEmpty) {
-        await initWorkspaceIfEmpty(absRoot, cleanUser);
-      } else if (!fs.statSync(absRoot).isDirectory()) {
+        await initWorkspaceIfEmpty(workspaceRoot, cleanUser);
+      } else if (!fs.statSync(workspaceRoot).isDirectory()) {
         res.status(400).json({ error: 'Workspace path must be a directory.' });
         return;
       }
-      session.state.connection.worktreePath = fs.realpathSync.native(absRoot);
+      session.state.connection.worktreePath = fs.realpathSync.native(workspaceRoot);
       updatePresenceFileLocal(session.state.connection.worktreePath, cleanUser, 'code', 'Workspace root');
       await refreshLocalState(session);
-    } catch (err: unknown) {
-      res.status(500).json({ error: err instanceof Error ? err.message : 'Failed to open local workspace.' });
+    } catch {
+      res.status(500).json({ error: 'Could not open the local workspace. Check the folder and your permissions.' });
       return;
     }
 
@@ -1880,13 +1896,9 @@ post('/api/auth/login', async (req, res) => {
     session.pollTimer = setInterval(() => void pollSsh(session), 2000);
     sessions.set(token, session);
     res.json({ ok: true, token, state: session.state });
-  } catch (err: unknown) {
+  } catch {
     void closeSshProcesses(session)?.catch(() => {});
-    const msg = err instanceof Error ? err.message : 'Unable to connect via SSH';
-    res.status(502).json({
-      error: msg === AGENT_UPGRADE_REQUIRED ? msg
-        : `${msg}. Ensure key-based SSH access works to ${cleanUser}@${cleanHost} and the agent is installed at ${sshWorkspace.agentPath}.`,
-    });
+    res.status(502).json({ error: session.state.connection.sshError || sshAgentUnavailable });
   }
 });
 
@@ -1944,7 +1956,7 @@ post('/api/cluster/folder', requireAuth, async (req, res) => {
       }
     } else {
       const rootDir = session.state.connection.worktreePath;
-      const target = resolveSafeWorkspacePath(rootDir, nextDir);
+      const target = resolveWorkspacePath(rootDir, nextDir);
       if (!fs.statSync(target).isDirectory()) throw new Error('Workspace path is not a directory');
       session.state.entries = listLocalFolder(rootDir, nextDir);
       session.currentDir = nextDir;
@@ -2011,7 +2023,7 @@ post('/api/cluster/files/create', requireAuth, async (req, res) => {
       await refreshSshState(session);
     } else {
       const rootDir = session.state.connection.worktreePath;
-      const target = resolveSafeWorkspacePath(rootDir, cleanPath);
+      const target = resolveWorkspacePath(rootDir, cleanPath);
       if (fs.existsSync(target)) {
         res.status(409).json({ error: 'File already exists' });
         return;
@@ -2090,7 +2102,7 @@ post('/api/cluster/files/save', requireAuth, async (req, res) => {
       });
       return;
     }
-    const target = resolveSafeWorkspacePath(rootDir, filePath);
+    const target = resolveWorkspacePath(rootDir, filePath);
     if (typeof expectedRevision === 'number') {
       const stat = fs.lstatSync(target, { throwIfNoEntry: false });
       if (!stat?.isFile()) {
@@ -2184,7 +2196,7 @@ post('/api/cluster/files/resolve', requireAuth, async (req, res) => {
       await refreshSshState(session).catch(() => { session.nextWorkspaceRefresh = 0; });
     } else {
       const rootDir = session.state.connection.worktreePath;
-      const target = resolveSafeWorkspacePath(rootDir, filePath);
+      const target = resolveWorkspacePath(rootDir, filePath);
       const index = await runExec('git', ['--literal-pathspecs', 'ls-files', '--unmerged', '-z', '--', filePath], rootDir, false);
       if (!index.ok) throw new Error(index.stderr || 'Could not read the Git index.');
       const stages = new Set(index.stdout.split('\0').flatMap((entry) => {
@@ -2898,12 +2910,10 @@ post('/api/cluster/reconnect', requireAuth, async (req, res) => {
         }
       }
       await connectSsh(session);
-    } catch (error) {
+    } catch {
       session.state.connection.sshConnected = false;
       broadcastState(session);
-      const message = error instanceof Error && error.message === AGENT_UPGRADE_REQUIRED
-        ? AGENT_UPGRADE_REQUIRED : 'SSH reconnect failed. Check the connection and agent setup, then try again.';
-      res.status(502).json({ error: message, state: session.state });
+      res.status(502).json({ error: session.state.connection.sshError || sshAgentUnavailable, state: session.state });
       return;
     }
   } else {
@@ -2941,14 +2951,11 @@ post('/api/cluster/runs/:id/best', requireAuth, async (req, res) => {
     }
     return;
   }
-  const rootDir = session.mode === 'local' ? session.state.connection.worktreePath : undefined;
-  const bestFile = rootDir ? hubFile(rootDir, 'best_run.json') : undefined;
-  const targetState = bestFile
-    ? readJsonSafe<{ runId: string | null }>(bestFile, { runId: null }).runId !== run.id
-    : !run.isBest;
+  const bestFile = hubFile(session.state.connection.worktreePath, 'best_run.json');
+  const targetState = readJsonSafe<{ runId: string | null }>(bestFile, { runId: null }).runId !== run.id;
   for (const r of session.state.runs) r.isBest = false;
   run.isBest = targetState;
-  if (bestFile) writeJsonSafe(bestFile, { runId: targetState ? run.id : null });
+  writeJsonSafe(bestFile, { runId: targetState ? run.id : null });
   if (targetState) {
     appendActivityLocal(session, session.state.connection.user, 'marked run best:', `${run.id}`, 'results', run.id);
   }

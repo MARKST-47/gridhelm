@@ -42,3 +42,14 @@ export function resolveWorkspacePath(root: string, relativePath: string, interna
   }
   return target;
 }
+
+export function resolveLocalWorkspaceRoot(candidate: string): string {
+  try {
+    return fs.realpathSync.native(candidate);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
+    const parent = path.dirname(candidate);
+    if (parent === candidate || fs.lstatSync(candidate, { throwIfNoEntry: false })) throw error;
+    return path.join(resolveLocalWorkspaceRoot(parent), path.basename(candidate));
+  }
+}
