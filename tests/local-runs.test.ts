@@ -15,7 +15,7 @@ import type { ClusterState, ExperimentRun, GitPushTarget, SlurmJob } from '../sr
 const origin = 'http://127.0.0.1:3000';
 let launchKey = '';
 
-async function startServer(t: TestContext, options: { restrictPath?: boolean; controlledClock?: boolean; pathPrefix?: string } = {}) {
+async function startServer(t: TestContext, options: { restrictPath?: boolean; controlledClock?: boolean; pathPrefix?: string; preload?: string } = {}) {
   const parent = await fs.mkdtemp(path.join(os.tmpdir(), 'gridhelm-local-run-test-'));
   const workspace = path.join(parent, 'workspace');
   const agentPath = path.join(parent, 'cluster_agent.py');
@@ -23,7 +23,7 @@ async function startServer(t: TestContext, options: { restrictPath?: boolean; co
   await fs.mkdir(workspace);
   await fs.mkdir(emptyPath);
   await fs.writeFile(agentPath, CLUSTER_AGENT_PY);
-  const env: NodeJS.ProcessEnv = { ...process.env, NODE_ENV: 'production' };
+  const env: NodeJS.ProcessEnv = { ...process.env, NODE_ENV: 'production', GRIDHELM_SSH_REUSE_MASTER: '0' };
   if (options.restrictPath) {
     for (const key of Object.keys(env)) {
       if (key.toLowerCase() === 'path') delete env[key];
@@ -32,6 +32,7 @@ async function startServer(t: TestContext, options: { restrictPath?: boolean; co
   }
   if (options.pathPrefix) env.PATH = options.pathPrefix + path.delimiter + (env.PATH || '');
   const args = ['--import', 'tsx'];
+  if (options.preload) args.push('--import', 'data:text/javascript,' + encodeURIComponent(options.preload));
   if (options.controlledClock) {
     const clock = [
       'const now = Date.now;',
@@ -89,9 +90,9 @@ async function login(workspacePath: string, user = 'test'): Promise<string> {
   return result.token;
 }
 
-async function submit(token: string): Promise<SlurmJob> {
+async function submit(token: string, script = 'train.py'): Promise<SlurmJob> {
   return (await request<{ job: SlurmJob }>('/api/cluster/jobs/submit', token, {
-    name: 'test', script: 'train.py',
+    name: 'test', script,
   })).job;
 }
 
@@ -107,9 +108,10 @@ async function waitForJob(token: string, id: string): Promise<SlurmJob> {
 test('production protects workspace requests and sets a browser script policy', { timeout: 15000 }, async (t) => {
   const { workspace } = await startServer(t);
   const body = JSON.stringify({ mode: 'local', user: 'test', workspacePath: workspace });
-  for (const key of ['', '0'.repeat(64)]) {
+  const wrongKey = launchKey.slice(0, -1) + (launchKey.endsWith('0') ? '1' : '0');
+  for (const key of [undefined, '', launchKey.slice(1), launchKey + '0', wrongKey]) {
     const denied = await fetch(origin + '/api/auth/login', {
-      method: 'POST', headers: { 'Content-Type': 'application/json', 'X-GridHelm-Launch-Key': key }, body,
+      method: 'POST', headers: { 'Content-Type': 'application/json', ...(key !== undefined && { 'X-GridHelm-Launch-Key': key }) }, body,
     });
     assert.equal(denied.status, 403);
     assert.match((await denied.json()).error, /link.*terminal/i);
@@ -117,10 +119,15 @@ test('production protects workspace requests and sets a browser script policy', 
   const token = await login(workspace);
   const url = origin + '/api/cluster/state';
   const headers = { Authorization: 'Bearer ' + token };
-  assert.equal((await fetch(url)).status, 401);
-  assert.equal((await fetch(url, { headers: { ...headers, Origin: 'https://example.invalid' } })).status, 403);
+  for (const authorization of [undefined, 'Bearer invalid', 'Basic ' + token]) {
+    const invalid = await fetch(url, { headers: authorization ? { Authorization: authorization } : {} });
+    assert.equal(invalid.status, 401);
+  }
+  for (const requestOrigin of ['null', 'https://example.invalid', 'http://127.0.0.1:8080']) {
+    assert.equal((await fetch(url, { headers: { ...headers, Origin: requestOrigin } })).status, 403, requestOrigin);
+  }
 
-  const response = await fetch(url, { headers });
+  const response = await fetch(url, { headers: { ...headers, Origin: origin } });
   assert.equal(response.status, 200);
   assert.equal(response.headers.get('cache-control'), 'no-store');
   const policy = response.headers.get('content-security-policy')?.split('; ');
@@ -134,6 +141,32 @@ test('production protects workspace requests and sets a browser script policy', 
   assert.equal((await fetch(url, { headers })).status, 401);
 });
 
+test('local sign-in rejects a new workspace whose parent points to a system folder', {
+  skip: process.platform === 'win32', timeout: 15000,
+}, async (t) => {
+  const folder = `gridhelm-blocked-${process.pid}`;
+  // Keep the system directory untouched even if the request gets past the check.
+  const preload = `import fs from 'node:fs';
+const mkdir = fs.mkdirSync;
+fs.mkdirSync = (target, options) => {
+  if (String(target).endsWith('/${folder}')) throw new Error('Test blocked an attempted workspace write');
+  return mkdir(target, options);
+};`;
+  const { workspace } = await startServer(t, { preload });
+  const linkedParent = path.join(workspace, 'linked-parent');
+  await fs.symlink('/usr', linkedParent, 'dir');
+  const workspacePath = path.join(linkedParent, folder);
+
+  const response = await fetch(origin + '/api/auth/login', {
+    method: 'POST', headers: { 'X-GridHelm-Launch-Key': launchKey, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ mode: 'local', user: 'test', workspacePath, initIfEmpty: true }),
+  });
+
+  assert.equal(response.status, 400);
+  assert.match((await response.json()).error, /system root directories/i);
+  await assert.rejects(fs.stat(workspacePath), { code: 'ENOENT' });
+});
+
 test('SSH uses hardened options and reconnect reports an unavailable agent', {
   skip: process.platform === 'win32', timeout: 15000,
 }, async (t) => {
@@ -142,43 +175,66 @@ test('SSH uses hardened options and reconnect reports an unavailable agent', {
   await fs.writeFile(path.join(tools, 'ssh'), `#!/usr/bin/env node
 const fs = require('node:fs');
 const path = require('node:path');
-const failed = () => fs.existsSync(path.join(__dirname, 'offline'));
-const outdated = () => fs.existsSync(path.join(__dirname, 'outdated'));
+const failure = path.join(__dirname, 'offline');
+const version = path.join(__dirname, 'version');
 fs.writeFileSync(path.join(__dirname, 'args'), JSON.stringify(process.argv.slice(2)));
-if (failed()) process.exit(1);
+if (fs.existsSync(failure)) {
+  fs.writeSync(2, fs.readFileSync(failure, 'utf8') + '. Configuration file: ' + path.join(__dirname, 'private-ssh-config') + '\\n');
+  process.exit(1);
+}
 require('node:readline').createInterface({ input: process.stdin }).on('line', (line) => {
   const { id } = JSON.parse(line);
-  console.log(JSON.stringify(failed() ? { id, error: 'Agent unavailable' } : { id, result: { protocolVersion: outdated() ? 3 : ${CLUSTER_AGENT_PROTOCOL} } }));
+  const response = fs.existsSync(failure)
+    ? { id, error: 'Agent unavailable' }
+    : { id, result: { protocolVersion: JSON.parse(fs.readFileSync(version, 'utf8')) } };
+  console.log(JSON.stringify(response));
 });
 `, { mode: 0o700 });
   await startServer(t, { pathPrefix: tools });
   const credentials = { mode: 'ssh', user: 'test', host: 'server.example', workspacePath: '~/workspace' };
-  await fs.writeFile(path.join(tools, 'outdated'), '');
-  const rejected = await fetch(origin + '/api/auth/login', {
+  const signIn = () => fetch(origin + '/api/auth/login', {
     method: 'POST', headers: { 'X-GridHelm-Launch-Key': launchKey, 'Content-Type': 'application/json' },
     body: JSON.stringify(credentials),
   });
-  assert.equal(rejected.status, 502);
-  assert.match((await rejected.json()).error, /install the current GridHelm agent/);
-  await fs.unlink(path.join(tools, 'outdated'));
+  const version = path.join(tools, 'version');
+  for (const protocol of [CLUSTER_AGENT_PROTOCOL - 1, CLUSTER_AGENT_PROTOCOL + 1, null]) {
+    await fs.writeFile(version, JSON.stringify(protocol));
+    const rejected = await signIn();
+    assert.equal(rejected.status, 502, 'agent protocol ' + protocol);
+    assert.match((await rejected.json()).error, /install the current GridHelm agent/);
+  }
+  await fs.writeFile(version, JSON.stringify(CLUSTER_AGENT_PROTOCOL));
   const { token } = await request<{ token: string }>('/api/auth/login', undefined, credentials);
   const args: string[] = JSON.parse(await fs.readFile(path.join(tools, 'args'), 'utf8'));
   for (const option of ['StrictHostKeyChecking=yes', 'ForwardAgent=no', 'ClearAllForwardings=yes', '-x']) {
     assert.ok(args.includes(option), option);
   }
-  await fs.writeFile(path.join(tools, 'offline'), '');
-  const response = await fetch(origin + '/api/cluster/reconnect', {
-    method: 'POST', headers: { Authorization: 'Bearer ' + token, 'Content-Type': 'application/json' }, body: '{}',
-  });
-  assert.equal(response.status, 502);
-  const result = await response.json();
-  assert.equal(result.state.connection.sshConnected, false);
-  assert.equal(result.state.connection.mlflowTunnelOpen, false);
+  for (const [stderr, expected] of [
+    ['Host key verification failed', /host key is unverified/i],
+    ['REMOTE HOST IDENTIFICATION HAS CHANGED', /host key changed/i],
+    ['Permission denied (publickey)', /SSH authentication failed/i],
+  ] as const) {
+    await fs.writeFile(path.join(tools, 'offline'), stderr);
+    const response = await fetch(origin + '/api/cluster/reconnect', {
+      method: 'POST', headers: { Authorization: 'Bearer ' + token, 'Content-Type': 'application/json' }, body: '{}',
+    });
+    assert.equal(response.status, 502, stderr);
+    const result = await response.json();
+    assert.match(result.error, expected);
+    assert.equal(result.state.connection.sshError, result.error);
+    assert.ok(!JSON.stringify(result).includes('private-ssh-config'));
+    assert.equal(result.state.connection.sshConnected, false);
+    assert.equal(result.state.connection.mlflowTunnelOpen, false);
+
+    const signedOut = await signIn();
+    assert.equal(signedOut.status, 502, stderr);
+    assert.deepEqual(await signedOut.json(), { error: result.error });
+  }
 });
 
-test('MLflow readiness requires a successful health response from the service', async (t) => {
-  let status = 200;
-  let body = 'OK';
+test('MLflow readiness requires exactly HTTP 200 and an OK health response', async (t) => {
+  let status: number;
+  let body: string;
   const service = createServer((request, response) => {
     assert.equal(request.url, '/health');
     response.writeHead(status);
@@ -190,12 +246,11 @@ test('MLflow readiness requires a successful health response from the service', 
   const address = service.address();
   assert.ok(address && typeof address !== 'string');
 
-  assert.equal(await isMlflowReady(address.port), true);
-  status = 503;
-  assert.equal(await isMlflowReady(address.port), false);
-  status = 200;
-  body = '<html>Other service</html>';
-  assert.equal(await isMlflowReady(address.port), false);
+  for (status of [200, 201, 404, 503]) {
+    for (body of ['OK', '', 'O', 'OK\n', '<html>Other service</html>']) {
+      assert.equal(await isMlflowReady(address.port), status === 200 && body === 'OK', JSON.stringify({ status, body }));
+    }
+  }
 });
 
 test('local and SSH agent resolutions preserve indentation and stage only the resolved file', { timeout: 15000 }, async (t) => {
@@ -227,20 +282,31 @@ test('local and SSH agent resolutions preserve indentation and stage only the re
   assert.equal(git('show', ':code.py'), '    theirs\n    end\n\n');
 
   git('merge', '--abort');
-  const legacy = path.join(workspace, 'legacy.txt');
+  const legacyFiles = ['café', 'piñata', '£80'].map((suffix, index) => ({ name: 'legacy-' + index + '.txt', suffix }));
   git('switch', '-c', 'legacy-base');
-  await fs.writeFile(legacy, Buffer.from('base\ncafé\n', 'latin1'));
-  git('add', 'legacy.txt');
+  for (const { name, suffix } of legacyFiles) {
+    await fs.writeFile(path.join(workspace, name), Buffer.from('base\n' + suffix + '\n', 'latin1'));
+  }
+  git('add', '--', ...legacyFiles.map(({ name }) => name));
   git('commit', '-m', 'legacy base');
   git('switch', '-c', 'legacy-incoming');
-  await fs.writeFile(legacy, Buffer.from('incoming\ncafé\n', 'latin1'));
+  for (const { name, suffix } of legacyFiles) {
+    await fs.writeFile(path.join(workspace, name), Buffer.from('incoming\n' + suffix + '\n', 'latin1'));
+  }
   git('commit', '-am', 'legacy incoming');
   git('switch', 'legacy-base');
-  await fs.writeFile(legacy, Buffer.from('current\ncafé\n', 'latin1'));
+  for (const { name, suffix } of legacyFiles) {
+    await fs.writeFile(path.join(workspace, name), Buffer.from('current\n' + suffix + '\n', 'latin1'));
+  }
   git('commit', '-am', 'legacy current');
   assert.throws(() => git('merge', 'legacy-incoming'));
-  await request('/api/cluster/files/resolve', token, { path: 'legacy.txt', resolution: 'both' });
-  assert.deepEqual(await fs.readFile(legacy), Buffer.from('current\nincoming\ncafé\n', 'latin1'));
+  for (const [index, { name, suffix }] of legacyFiles.entries()) {
+    await request('/api/cluster/files/resolve', token, { path: name, resolution: 'both' });
+    const expected = Buffer.from('current\nincoming\n' + suffix + '\n', 'latin1');
+    assert.deepEqual(await fs.readFile(path.join(workspace, name)), expected);
+    assert.deepEqual(execFileSync('git', ['show', ':' + name], { cwd: workspace }), expected);
+    for (const file of legacyFiles.slice(index + 1)) assert.ok(git('ls-files', '--unmerged', '--', file.name));
+  }
 
   git('merge', '--abort');
   git('switch', 'main');
@@ -307,12 +373,14 @@ test('Local Folder commits a message, rebases a pull, pushes, and reports pull c
     method: 'POST', headers: { Authorization: 'Bearer ' + token, 'Content-Type': 'application/json' },
     body: JSON.stringify(body),
   });
-  git(workspace, 'switch', '-c', 'different-branch');
   const before = git(workspace, 'rev-parse', 'HEAD');
-  const wrongBranch = await postCommit(commitRequest);
-  assert.equal(wrongBranch.status, 409);
-  assert.equal(git(workspace, 'rev-parse', 'HEAD'), before);
-  assert.equal(git(workspace, 'diff', '--cached', '--name-only'), '');
+  for (const branch of ['different-branch', 'review/main']) {
+    git(workspace, 'switch', '-c', branch);
+    const wrongBranch = await postCommit(commitRequest);
+    assert.equal(wrongBranch.status, 409, branch);
+    assert.equal(git(workspace, 'rev-parse', 'HEAD'), before);
+    assert.equal(git(workspace, 'diff', '--cached', '--name-only'), '');
+  }
   git(workspace, 'switch', 'main');
   git(workspace, 'config', 'user.name', '');
   const failed = await postCommit(commitRequest);
@@ -336,8 +404,17 @@ test('Local Folder commits a message, rebases a pull, pushes, and reports pull c
   await fs.writeFile(runsDirectory, '', { flag: 'wx' });
   const pulled = await request<{ warning?: string }>('/api/cluster/git/pull', token, {});
   assert.match(pulled.warning ?? '', /pull succeeded.*activity.*refresh/i);
-  await fs.unlink(runsDirectory);
   await fs.rmdir(activityLog);
+  const staleState = await request<{ warning?: string }>('/api/cluster/git/pull', token, {});
+  assert.match(staleState.warning ?? '', /pull succeeded.*refresh/i);
+  await fs.unlink(runsDirectory);
+  await fs.unlink(activityLog);
+  await fs.mkdir(activityLog);
+  const staleActivity = await request<{ warning?: string }>('/api/cluster/git/pull', token, {});
+  assert.match(staleActivity.warning ?? '', /pull succeeded.*activity/i);
+  await fs.rmdir(activityLog);
+  const refreshed = await request<{ warning?: string }>('/api/cluster/git/pull', token, {});
+  assert.equal(refreshed.warning, undefined);
   assert.equal(await fs.readFile(path.join(workspace, 'shared.txt'), 'utf8'), 'upstream update\n');
   assert.equal(git(workspace, 'log', '-1', '--format=%B').trimEnd(), message);
   git(workspace, 'branch', 'other');
@@ -345,18 +422,15 @@ test('Local Folder commits a message, rebases a pull, pushes, and reports pull c
   const otherBefore = git(remote, 'rev-parse', 'other');
   git(workspace, 'switch', 'other');
   const revision = Math.round((await fs.stat(path.join(workspace, 'shared.txt'))).mtimeMs);
-  const wrongBranchSave = await fetch(origin + '/api/cluster/files/save', {
-    method: 'POST', headers: { Authorization: 'Bearer ' + token, 'Content-Type': 'application/json' },
-    body: JSON.stringify({ path: 'shared.txt', content: 'must not be written\n', expectedMtimeMs: revision, sync: true, expectedBranch: 'main' }),
-  });
-  assert.equal(wrongBranchSave.status, 409);
-  assert.equal(await fs.readFile(path.join(workspace, 'shared.txt'), 'utf8'), 'upstream update\n');
-  for (const force of [false, true]) {
+  for (const options of [{}, { force: true }, { sync: true }]) {
     const saved = await fetch(origin + '/api/cluster/files/save', {
       method: 'POST', headers: { Authorization: 'Bearer ' + token, 'Content-Type': 'application/json' },
-      body: JSON.stringify({ path: 'shared.txt', content: 'must not be written\n', expectedMtimeMs: revision, force, expectedBranch: 'main' }),
+      body: JSON.stringify({ path: 'shared.txt', content: 'must not be written\n', expectedMtimeMs: revision, expectedBranch: 'main', ...options }),
     });
     assert.equal(saved.status, 409);
+    const conflict = await saved.json();
+    assert.equal(conflict.branchChanged, true);
+    assert.equal(conflict.syncPaused, options.sync === true);
     assert.equal(await fs.readFile(path.join(workspace, 'shared.txt'), 'utf8'), 'upstream update\n');
   }
   git(workspace, 'commit', '--allow-empty', '-m', 'Do not publish this branch');
@@ -382,6 +456,7 @@ test('Local Folder commits a message, rebases a pull, pushes, and reports pull c
   });
   assert.equal(multiTarget.status, 400);
   git(workspace, 'config', '--unset-all', 'remote.origin.pushurl');
+  await fs.unlink(activityLog);
   await fs.mkdir(activityLog);
   const pushed = await request<{ warning?: string }>('/api/cluster/git/push', token, { target });
   assert.match(pushed.warning ?? '', /push succeeded.*activity/i);
@@ -389,19 +464,6 @@ test('Local Folder commits a message, rebases a pull, pushes, and reports pull c
   assert.equal(git(remote, 'rev-parse', 'main'), git(workspace, 'rev-parse', 'HEAD'));
   assert.equal(git(remote, 'rev-parse', 'other'), otherBefore);
   assert.equal(git(remote, 'tag').trim(), '');
-
-  const missingRemote = path.join(base, 'missing-private-remote.git');
-  git(workspace, 'config', 'remote.origin.pushurl', missingRemote);
-  const missingTarget = await request<{ target: GitPushTarget }>('/api/cluster/git/push-target', token, {});
-  const failedPush = await fetch(origin + '/api/cluster/git/push', {
-    method: 'POST', headers: { Authorization: 'Bearer ' + token, 'Content-Type': 'application/json' },
-    body: JSON.stringify(missingTarget),
-  });
-  assert.equal(failedPush.status, 400);
-  const failureText = await failedPush.text();
-  assert.ok(!failureText.includes(missingRemote), 'Push response exposed the remote path');
-  assert.match(JSON.parse(failureText).error, /push.*terminal/i);
-  git(workspace, 'config', '--unset-all', 'remote.origin.pushurl');
 
   const agent = (method: string, params = {}) => JSON.parse(execFileSync(process.platform === 'win32' ? 'python' : 'python3', [agentPath], {
     env: { ...process.env, GRIDHELM_WORKSPACE: workspace },
@@ -414,24 +476,30 @@ test('Local Folder commits a message, rebases a pull, pushes, and reports pull c
   assert.equal(agent('git_push').error, 'Unknown method: git_push');
   assert.equal(agent('git_push_branch', { target: { ...target, destination: 'refs/heads/other' } }).ok, false);
   assert.equal(agent('git_push_branch', { target }).ok, true);
-  git(workspace, 'config', 'remote.origin.pushurl', missingRemote);
-  const agentFailure = agent('git_push_branch', { target: missingTarget.target });
-  assert.equal(agentFailure.ok, false);
-  assert.ok(!JSON.stringify(agentFailure).includes(missingRemote), 'Agent response exposed the remote path');
-  git(workspace, 'config', '--unset-all', 'remote.origin.pushurl');
 
-  git(workspace, 'remote', 'set-url', 'origin', missingRemote);
-  const failedPull = await fetch(origin + '/api/cluster/git/pull', {
-    method: 'POST', headers: { Authorization: 'Bearer ' + token, 'Content-Type': 'application/json' }, body: '{}',
-  });
-  assert.equal(failedPull.status, 400);
-  const pullFailureText = await failedPull.text();
-  assert.ok(!pullFailureText.includes(missingRemote), 'Pull response exposed the remote path');
-  assert.match(JSON.parse(pullFailureText).error, /pull.*terminal/i);
-  const agentPullFailure = agent('git_pull');
-  assert.equal(agentPullFailure.ok, false);
-  assert.ok(!JSON.stringify(agentPullFailure).includes(missingRemote), 'Agent pull exposed the remote path');
-  git(workspace, 'remote', 'set-url', 'origin', remote);
+  for (const name of ['missing-private-remote.git', 'another private remote.git']) {
+    const missingRemote = path.join(base, name);
+    git(workspace, 'remote', 'set-url', 'origin', missingRemote);
+    const pushRequest = await request<{ target: GitPushTarget }>('/api/cluster/git/push-target', token, {});
+    for (const [operation, params, agentMethod] of [
+      ['push', pushRequest, 'git_push_branch'],
+      ['pull', {}, 'git_pull'],
+    ] as const) {
+      const failed = await fetch(origin + '/api/cluster/git/' + operation, {
+        method: 'POST', headers: { Authorization: 'Bearer ' + token, 'Content-Type': 'application/json' },
+        body: JSON.stringify(params),
+      });
+      assert.equal(failed.status, 400, operation);
+      const result = await failed.json();
+      assert.match(result.error, new RegExp(operation + '.*terminal', 'i'));
+      assert.ok(!JSON.stringify(result).includes(name), operation + ' response exposed the remote path');
+
+      const agentFailure = agent(agentMethod, params);
+      assert.equal(agentFailure.ok, false, agentMethod);
+      assert.ok(!JSON.stringify(agentFailure).includes(name), agentMethod + ' response exposed the remote path');
+    }
+    git(workspace, 'remote', 'set-url', 'origin', remote);
+  }
   assert.equal(git(remote, 'rev-parse', 'main'), git(workspace, 'rev-parse', 'HEAD'));
   assert.equal(git(remote, 'rev-parse', 'other'), otherBefore);
   assert.equal(git(remote, 'tag').trim(), '');
@@ -500,10 +568,16 @@ test('a local Python startup failure leaves the server and failure record availa
     expectedMtimeMs: Math.round((await fs.stat(file)).mtimeMs),
   });
   assert.equal(saved.ok, true);
-  const job = await submit(token);
-  assert.equal((await waitForJob(token, job.id)).state, 'FAILED');
+  await fs.mkdir(path.join(workspace, 'scripts'));
+  await fs.writeFile(path.join(workspace, 'scripts', 'train more.py'), 'print("training")\n');
+  const jobs: SlurmJob[] = [];
+  for (const script of ['train.py', 'scripts/train more.py']) {
+    const job = await submit(token, script);
+    assert.equal((await waitForJob(token, job.id)).state, 'FAILED', script);
+    jobs.push(job);
+  }
   const state = await request<ClusterState>('/api/cluster/state', token);
-  assert.equal(state.runs.find((run) => run.id === job.mlflowRunId)?.status, 'FAILED');
+  for (const job of jobs) assert.equal(state.runs.find((run) => run.id === job.mlflowRunId)?.status, 'FAILED', job.script);
 });
 
 test('local refresh, concurrent logins and retry preserve run identity and the original snapshot', { timeout: 30000 }, async (t) => {
@@ -532,23 +606,33 @@ test('local refresh, concurrent logins and retry preserve run identity and the o
     request('/api/cluster/runs/' + first.mlflowRunId + '/note', firstToken, { text: 'first session' }),
     request('/api/cluster/runs/' + first.mlflowRunId + '/note', secondToken, { text: 'second session' }),
   ]);
-  const completed = await waitForJob(firstToken, first.id);
-  assert.equal(completed.state, 'COMPLETED');
-  assert.ok(completed.logs.includes('progress 2/2'));
-  assert.ok(completed.logs.includes('\x1b[31mcolored\x1b[0m'));
-  assert.ok(completed.logs.includes('WANDB_API_KEY=[redacted]'));
-  assert.ok(!completed.logs.join('\n').includes('fake-test-value'));
-  assert.equal((await waitForJob(secondToken, second.id)).state, 'COMPLETED');
-  const retry = (await request<{ job: SlurmJob }>('/api/cluster/jobs/' + first.id + '/resubmit', firstToken, {})).job;
-  assert.equal((await waitForJob(firstToken, retry.id)).state, 'COMPLETED');
+  await fs.writeFile(path.join(workspace, 'value.txt'), 'updated after submission');
+  const originals = [[firstToken, first], [secondToken, second]] as const;
+  const retries = await Promise.all(originals.map(async ([token, job]) => {
+    const completed = await waitForJob(token, job.id);
+    assert.equal(completed.state, 'COMPLETED');
+    assert.ok(completed.logs.includes('progress 2/2'));
+    assert.ok(completed.logs.includes('\x1b[31mcolored\x1b[0m'));
+    assert.ok(completed.logs.includes('WANDB_API_KEY=[redacted]'));
+    assert.ok(!completed.logs.join('\n').includes('fake-test-value'));
+    const retry = (await request<{ job: SlurmJob }>('/api/cluster/jobs/' + job.id + '/resubmit', token, {})).job;
+    assert.equal(retry.snapshotId, job.snapshotId);
+    assert.equal((await waitForJob(token, retry.id)).state, 'COMPLETED');
+    assert.equal(await fs.readFile(path.join(workspace, '.hub', 'snapshots', job.snapshotId, 'value.txt'), 'utf8'), 'initial');
+    return retry;
+  }));
+  const jobs = [first, second, ...retries];
+  assert.equal(new Set(jobs.map((job) => job.id)).size, jobs.length);
+  assert.equal(new Set(jobs.map((job) => job.mlflowRunId)).size, jobs.length);
   const observer = await login(workspace);
   const state = await request<ClusterState>('/api/cluster/state', observer);
-  assert.equal(state.runs.filter((run) => run.status === 'FINISHED').length, 3);
+  assert.deepEqual(new Set(state.runs.filter((run) => run.status === 'FINISHED').map((run) => run.id)),
+    new Set(jobs.map((job) => job.mlflowRunId)));
   const firstRun = state.runs.find((run) => run.id === first.mlflowRunId);
   assert.deepEqual(new Set(firstRun?.notes.map((note) => note.text)), new Set(['first session', 'second session']));
   assert.equal(firstRun?.series.length, 1);
   assert.notEqual(firstRun?.duration, '00:00:00');
-  assert.equal(await fs.readFile(path.join(workspace, '.hub', 'snapshots', first.snapshotId, 'value.txt'), 'utf8'), 'initial');
+  assert.equal(await fs.readFile(path.join(workspace, 'value.txt'), 'utf8'), 'updated after submission');
 });
 
 test('legacy run notes survive local updates and best toggles use the latest workspace record', { timeout: 15000 }, async (t) => {
@@ -585,18 +669,26 @@ test('a recovered stale local run is unknown without changing another user’s a
   };
   const recordDir = path.join(workspace, '.hub', 'runs');
   await fs.mkdir(recordDir, { recursive: true });
-  const record = path.join(recordDir, stale.id + '.json');
-  await fs.writeFile(record, JSON.stringify(stale));
   await fs.writeFile(path.join(workspace, 'train.py'), 'import time\ntime.sleep(30)\n');
   const owner = await login(workspace, 'other');
   const job = await submit(owner);
+  const recoveredRuns = [
+    stale,
+    { ...stale, id: 'run-reused-job-id', jobId: job.id },
+    { ...stale, id: 'run-already-finished', status: 'FINISHED' },
+    { ...stale, id: 'run-already-failed', status: 'FAILED' },
+  ] satisfies ExperimentRun[];
+  for (const run of recoveredRuns) await fs.writeFile(path.join(recordDir, run.id + '.json'), JSON.stringify(run));
   const viewer = await login(workspace);
   const state = await request<ClusterState>('/api/cluster/state', viewer);
   await request('/api/cluster/jobs/' + job.id + '/cancel', owner, {});
-  const abandoned = state.runs.find((run) => run.id === stale.id);
-  assert.equal(abandoned?.status, 'UNKNOWN');
-  assert.match(abandoned?.statusDetail ?? '', /No active local process/);
-  assert.equal(JSON.parse(await fs.readFile(record, 'utf8')).status, 'RUNNING');
+  for (const run of recoveredRuns) {
+    const observed = state.runs.find((item) => item.id === run.id);
+    assert.equal(observed?.status, run.status === 'RUNNING' ? 'UNKNOWN' : run.status, run.id);
+    if (run.status === 'RUNNING') assert.match(observed?.statusDetail ?? '', /No active local process/);
+    const record = path.join(recordDir, run.id + '.json');
+    assert.equal(JSON.parse(await fs.readFile(record, 'utf8')).status, run.status, run.id);
+  }
   assert.equal(state.runs.find((run) => run.id === job.mlflowRunId)?.status, 'RUNNING');
 });
 
@@ -627,15 +719,25 @@ test('local snapshot limits reject excessive input and retained storage before c
   const snapshots = path.join(root, 'snapshots');
   await fs.mkdir(workspace);
   await fs.mkdir(snapshots);
-  await fs.writeFile(path.join(workspace, 'a.txt'), 'abc');
-  await fs.writeFile(path.join(workspace, 'b.txt'), 'def');
-  assert.throws(() => prepareLocalSnapshot(workspace, undefined, { files: 1, bytes: 20 }), /file or byte limit/);
-  assert.throws(() => prepareLocalSnapshot(workspace, undefined, { files: 5, bytes: 5 }), /file or byte limit/);
-  const manifest = prepareLocalSnapshot(workspace);
-  assert.equal(manifest.totalBytes, 6);
   await fs.writeFile(path.join(snapshots, 'retained.txt'), 'abc');
-  assert.throws(() => enforceLocalSnapshotBudget(snapshots, manifest, { files: 10, bytes: 8 }), /storage is full/);
-  assert.throws(() => enforceLocalSnapshotBudget(snapshots, manifest, { files: 2, bytes: 100 }), /storage is full/);
+  let totalBytes = 0;
+  for (const [index, value] of ['', 'abc', 'café'].entries()) {
+    await fs.writeFile(path.join(workspace, index + '.txt'), value);
+    const fileCount = index + 1;
+    totalBytes += Buffer.byteLength(value);
+    const manifest = prepareLocalSnapshot(workspace, undefined, { files: fileCount, bytes: totalBytes });
+    assert.equal(manifest.files.length, fileCount);
+    assert.equal(manifest.totalBytes, totalBytes);
+    assert.throws(() => prepareLocalSnapshot(workspace, undefined, { files: fileCount - 1, bytes: totalBytes }), /file or byte limit/);
+    if (totalBytes > 0) {
+      assert.throws(() => prepareLocalSnapshot(workspace, undefined, { files: fileCount, bytes: totalBytes - 1 }), /file or byte limit/);
+    }
+
+    const retainedLimit = { files: fileCount + 1, bytes: totalBytes + 3 };
+    assert.doesNotThrow(() => enforceLocalSnapshotBudget(snapshots, manifest, retainedLimit));
+    assert.throws(() => enforceLocalSnapshotBudget(snapshots, manifest, { ...retainedLimit, bytes: retainedLimit.bytes - 1 }), /storage is full/);
+    assert.throws(() => enforceLocalSnapshotBudget(snapshots, manifest, { ...retainedLimit, files: retainedLimit.files - 1 }), /storage is full/);
+  }
   assert.deepEqual(await fs.readdir(snapshots), ['retained.txt']);
 });
 
@@ -647,19 +749,21 @@ test('local retention removes only an older terminal copy for the same owner', {
   const markers = path.join(hub, 'run-retention');
   for (const directory of [copies, records, markers]) await fs.mkdir(directory, { recursive: true });
   const old = Date.now() - 31 * 24 * 60 * 60 * 1000;
-  const fixtures = [
-    ['job-oldown', 'test', 'FINISHED', old],
-    ['job-recent', 'test', 'FINISHED', Date.now()],
-    ['job-others', 'other', 'FINISHED', old],
-    ['job-oldunk', 'test', 'RUNNING', old],
-  ] as const;
-  for (const [directory, owner, status, completedAt] of fixtures) {
-    await fs.mkdir(path.join(copies, directory));
-    const runId = 'run-' + directory;
-    await fs.writeFile(path.join(records, runId + '.json'), JSON.stringify({
-      id: runId, jobId: directory, user: owner, status, isBest: false, notes: [], series: [], artifacts: [],
-    }));
-    await fs.writeFile(path.join(markers, directory + '.json'), JSON.stringify({ owner, runId, jobId: directory, completedAt }));
+  const recent = Date.now();
+  const fixtures: { directory: string; runId: string; removed: boolean }[] = [];
+  for (const owner of ['test', 'other']) {
+    for (const status of ['FINISHED', 'FAILED', 'RUNNING', 'UNKNOWN']) {
+      for (const completedAt of [old, recent]) {
+        const directory = 'job-' + String(fixtures.length).padStart(6, '0');
+        const runId = 'run-' + directory;
+        fixtures.push({ directory, runId, removed: owner === 'test' && completedAt === old && ['FINISHED', 'FAILED'].includes(status) });
+        await fs.mkdir(path.join(copies, directory), { mode: 0o700 });
+        await fs.writeFile(path.join(records, runId + '.json'), JSON.stringify({
+          id: runId, jobId: directory, user: owner, status, isBest: false, notes: [], series: [], artifacts: [],
+        }), { mode: 0o600 });
+        await fs.writeFile(path.join(markers, directory + '.json'), JSON.stringify({ owner, runId, jobId: directory, completedAt }), { mode: 0o600 });
+      }
+    }
   }
   await fs.mkdir(path.join(copies, 'job-idless'));
   await fs.writeFile(path.join(workspace, 'train.py'), 'print("training")\n');
@@ -667,8 +771,14 @@ test('local retention removes only an older terminal copy for the same owner', {
   const job = await submit(token);
   assert.equal((await waitForJob(token, job.id)).state, 'COMPLETED');
   const names = await fs.readdir(copies);
-  assert.ok(!names.includes('job-oldown'));
-  for (const directory of ['job-recent', 'job-others', 'job-oldunk', 'job-idless']) assert.ok(names.includes(directory));
+  const retainedMarkers = await fs.readdir(markers);
+  const retainedRecords = await fs.readdir(records);
+  for (const { directory, runId, removed } of fixtures) {
+    assert.equal(names.includes(directory), !removed, directory);
+    assert.equal(retainedMarkers.includes(directory + '.json'), !removed, directory);
+    assert.ok(retainedRecords.includes(runId + '.json'), runId);
+  }
+  assert.ok(names.includes('job-idless'));
 });
 
 test('an abandoned session expires without killing the running local job', { timeout: 15000 }, async (t) => {
@@ -698,11 +808,11 @@ test('a returning owner can cancel an active local job after the first session e
 
   const separate = path.join(path.dirname(workspace), 'separate-workspace');
   await fs.mkdir(separate);
-  const [owner, otherUser, otherWorkspace, ownerPeer] = await Promise.all([
-    login(path.join(workspace, '.')), login(workspace, 'other'), login(separate), login(workspace),
+  const [owner, ownerPeer, ...nonOwners] = await Promise.all([
+    login(path.join(workspace, '.')), login(workspace), login(workspace, 'other'), login(separate), login(separate, 'other'),
   ]);
   const route = '/api/cluster/jobs/' + job.id + '/cancel';
-  for (const token of [otherUser, otherWorkspace]) {
+  for (const token of nonOwners) {
     const state = await request<ClusterState>('/api/cluster/state', token);
     assert.ok(state.jobs.every((entry) => entry.id !== job.id));
     const forbidden = await fetch(origin + route, { method: 'POST', headers: { Authorization: 'Bearer ' + token } });
@@ -730,25 +840,46 @@ test('saving a stale edit rejects deleted files and bounds large conflict respon
   assert.equal(state.activeFile?.path, 'train.py');
   const expectedMtimeMs = state.activeFile.modifiedAtMs;
   await fs.unlink(filename);
-  const save = await fetch(origin + '/api/cluster/files/save', {
+  const save = (options: { sync?: boolean; force?: boolean; expectedMtimeMs?: number } = {}) => fetch(origin + '/api/cluster/files/save', {
     method: 'POST',
     headers: { Authorization: 'Bearer ' + token, 'Content-Type': 'application/json' },
-    body: JSON.stringify({ path: 'train.py', content: 'print("after")\n', expectedMtimeMs, expectedBranch: 'main' }),
+    body: JSON.stringify({ path: 'train.py', content: 'print("after")\n', expectedMtimeMs, expectedBranch: 'main', ...options }),
   });
-  assert.equal(save.status, 409);
-  assert.equal((await save.json()).conflict, true);
-  await assert.rejects(fs.stat(filename), { code: 'ENOENT' });
 
-  await fs.writeFile(filename, Buffer.alloc(2 * 1024 * 1024 + 1, 'x'));
-  await fs.utimes(filename, (expectedMtimeMs + 10000) / 1000, (expectedMtimeMs + 10000) / 1000);
-  const conflict = await fetch(origin + '/api/cluster/files/save', {
-    method: 'POST',
-    headers: { Authorization: 'Bearer ' + token, 'Content-Type': 'application/json' },
-    body: JSON.stringify({ path: 'train.py', content: 'print("after")\n', expectedMtimeMs, expectedBranch: 'main' }),
-  });
-  assert.equal(conflict.status, 409);
-  const result = await conflict.json();
-  assert.match(result.error, /2 MB/);
-  assert.equal(result.serverContent, undefined);
-  assert.equal((await fs.stat(filename)).size, 2 * 1024 * 1024 + 1);
+  for (const sync of [false, true]) {
+    const deleted = await save({ sync });
+    assert.equal(deleted.status, 409, 'deleted, sync=' + sync);
+    assert.equal((await deleted.json()).conflict, true);
+    await assert.rejects(fs.stat(filename), { code: 'ENOENT' });
+  }
+
+  const limit = 2 * 1024 * 1024;
+  for (const size of [1, limit - 1, limit, limit + 1]) {
+    const current = 'x'.repeat(size);
+    await fs.writeFile(filename, current);
+    const changedAt = (expectedMtimeMs + 10000) / 1000;
+    await fs.utimes(filename, changedAt, changedAt);
+    const diskRevision = Math.round((await fs.stat(filename)).mtimeMs);
+    for (const sync of [false, true]) {
+      const conflict = await save({ sync });
+      assert.equal(conflict.status, 409, JSON.stringify({ size, sync }));
+      const result = await conflict.json();
+      assert.equal(result.conflict, true);
+      assert.equal(result.serverMtimeMs, diskRevision);
+      if (size > limit) {
+        assert.match(result.error, /2 MB/);
+        assert.equal(result.serverContent, undefined);
+      } else {
+        assert.ok(result.serverContent === current, 'stale response changed the server content');
+      }
+    }
+    assert.ok(await fs.readFile(filename, 'utf8') === current, 'stale save changed the file');
+  }
+
+  for (const options of [{ sync: true, force: true }, { sync: true, expectedMtimeMs: undefined }]) {
+    assert.equal((await save(options)).status, 400);
+    assert.equal((await fs.stat(filename)).size, limit + 1);
+  }
+  assert.equal((await save({ force: true })).status, 200);
+  assert.equal(await fs.readFile(filename, 'utf8'), 'print("after")\n');
 });

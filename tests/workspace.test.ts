@@ -4,7 +4,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
-import { isLocalRequest, resolveWorkspacePath } from '../workspaceSecurity.ts';
+import { isLocalRequest, resolveLocalWorkspaceRoot, resolveWorkspacePath } from '../workspaceSecurity.ts';
 import { makeSlurmScript, parseJobRequest } from '../slurm.ts';
 import { CLUSTER_AGENT_PY } from '../src/data/agentScript.ts';
 
@@ -13,6 +13,22 @@ test('browser requests must address the local app from its own origin', () => {
   assert.equal(isLocalRequest('127.0.0.1:3000', undefined, undefined, 3000), true);
   assert.equal(isLocalRequest('other.test:3000', undefined, undefined, 3000), false);
   assert.equal(isLocalRequest('localhost:3000', 'http://other.test', 'cross-site', 3000), false);
+  for (const port of [1, 3000, 8080, 65535]) {
+    for (const address of ['localhost', '127.0.0.1']) {
+      const host = `${address}:${port}`;
+      const origin = `http://${host}`;
+      for (const fetchSite of [undefined, 'same-origin', 'none']) {
+        assert.equal(isLocalRequest(host, origin, fetchSite, port), true, `${host} ${fetchSite}`);
+      }
+      const otherPort = port === 65535 ? 65534 : port + 1;
+      for (const otherOrigin of [`https://${host}`, `${origin}/`, `http://${address}:${otherPort}`]) {
+        assert.equal(isLocalRequest(host, otherOrigin, 'same-origin', port), false, otherOrigin);
+      }
+      for (const fetchSite of ['cross-site', 'same-site']) {
+        assert.equal(isLocalRequest(host, origin, fetchSite, port), false, `${host} ${fetchSite}`);
+      }
+    }
+  }
 });
 
 test('workspace paths support new files and keep internal metadata private', (t) => {
@@ -26,6 +42,23 @@ test('workspace paths support new files and keep internal metadata private', (t)
   assert.equal(resolveWorkspacePath(workspace, 'new/file.py'), path.join(fs.realpathSync.native(workspace), 'new', 'file.py'));
   assert.throws(() => resolveWorkspacePath(workspace, 'linked/file.py'));
   assert.throws(() => resolveWorkspacePath(workspace, '.git/config'));
+  assert.equal(resolveLocalWorkspaceRoot(path.join(workspace, 'linked', 'new', 'project')),
+    path.join(fs.realpathSync.native(outside), 'new', 'project'));
+  for (const depth of [0, 1, 4]) {
+    const parents = Array.from({ length: depth }, (_, index) => `part-${index}`);
+    const relative = [...parents, 'café.py'];
+    for (const separator of ['/', '\\']) {
+      assert.equal(resolveWorkspacePath(workspace, relative.join(separator)),
+        path.join(fs.realpathSync.native(workspace), ...relative));
+      for (const metadata of ['.git', '.GIT', '.Hub', '.hub']) {
+        assert.throws(() => resolveWorkspacePath(workspace, [...parents, metadata, 'config'].join(separator)),
+          /metadata is private/);
+      }
+    }
+    assert.equal(resolveLocalWorkspaceRoot(path.join(workspace, 'linked', ...parents)),
+      path.join(fs.realpathSync.native(outside), ...parents));
+    assert.throws(() => resolveWorkspacePath(workspace, ['linked', ...relative].join('/')), /symbolic links/);
+  }
 });
 
 test('default Slurm script runs from the isolated job directory', () => {
@@ -128,6 +161,13 @@ test('the Python agent isolates each Slurm attempt and retains terminal accounti
     '        assert unrecorded["jobId"] == "123" and "warning" in unrecorded',
     '    with patch("__main__.run_cmd", return_value=(1, "", "accounting unavailable")):',
     '        assert all(item["id"] != "123" for item in job_history([])["records"])',
+    '    for job_id in ("1", "123", "123_0", "123_99"):',
+    '        for same_attempt in (True, False):',
+    '            live_dir = new_dir if same_attempt else run_dir',
+    '            with patch("__main__.run_cmd", side_effect=[(0, str(live_dir), ""), (0, "", "")]) as scheduler:',
+    '                assert cancel_job(job_id, accepted["recordKey"])["ok"] is same_attempt, job_id',
+    '                assert scheduler.call_count == (2 if same_attempt else 1), job_id',
+    '                if same_attempt: assert scheduler.call_args.args[0] == ["scancel", "--", job_id]',
   ].join('\n');
   const python = process.platform === 'win32' ? 'python' : 'python3';
   const result = spawnSync(python, ['-'], { input: testCode, encoding: 'utf8' });
@@ -153,6 +193,12 @@ test('Slurm JSON preserves job identity and malformed legacy output leaves the q
     '    cli.return_value = (0, json.dumps({"jobs": [live]}), "")',
     '    task = query_squeue()["jobs"][0]',
     '    assert task["id"] == "123_0" and "a100=4" in task["tres"]',
+    '    for array_id in (1, 123, 123456):',
+    '        for task_id in (0, 1, 30):',
+    '            item = {**live, "array_job_id": array_id, "array_task_id": {"set": True, "number": task_id}}',
+    '            cli.return_value = (0, json.dumps({"jobs": [item]}), "")',
+    '            result = query_squeue()["jobs"][0]',
+    '            assert result["id"] == f"{array_id}_{task_id}" and result["recordKey"] == job["recordKey"], item',
     '    cli.return_value = (0, json.dumps({"jobs": [record], "errors": []}), "")',
     '    assert scheduler_accounting(["123"])[("123", job["recordKey"])] == ("COMPLETED", "00:01:02")',
     '    legacy_array = SLURM_SEPARATOR.join(["123_[1,3,...]", user, "PENDING", "0:00", "1:00", "1", "Priority", "debug", "now", workdir, "array|train"])',
@@ -160,7 +206,15 @@ test('Slurm JSON preserves job identity and malformed legacy output leaves the q
     '    assert query_squeue()["jobs"][0]["id"] == "123_[1,3,...]"',
     '    assert query_squeue()["available"] is False',
     '    assert "--json" not in cli.call_args.args[0]',
-    'assert "other clusters" in submit_sbatch("#!/bin/sh\\n#SBATCH --clusters=elsewhere\\n", "unused")["error"]',
+    '    for directive in ("--clusters=elsewhere", "--clusters elsewhere", "-M elsewhere", "-Melsewhere"):',
+    '        assert "other clusters" in submit_sbatch("#!/bin/sh\\n#SBATCH " + directive + "\\n", "unused")["error"], directive',
+    'for tool, prefix in (("squeue", "SQUEUE_"), ("sacct", "SACCT_"), ("scancel", "SCANCEL_")):',
+    '    for suffix in ("FORMAT", "CLUSTERS", "STATE"):',
+    '        unwanted = {prefix + suffix: "custom", "SLURM_CLUSTERS": "external", "SLURM_TIME_FORMAT": "custom"}',
+    '        with patch.dict(os.environ, {**unwanted, "SBATCH_ACCOUNT": "research"}), patch.object(subprocess, "run") as command:',
+    '            run_cmd([tool])',
+    '            passed = command.call_args.kwargs["env"]',
+    '            assert not unwanted.keys() & passed.keys() and passed["SBATCH_ACCOUNT"] == "research", (tool, suffix)',
   ].join('\n');
   const result = spawnSync(process.platform === 'win32' ? 'python' : 'python3', ['-'], { input: testCode, encoding: 'utf8' });
   assert.ifError(result.error);
@@ -178,10 +232,15 @@ test('active Slurm records survive the recent-history limit', () => {
     '    for job_id in range(1, 62):',
     '        key = f"{job_id:064x}"',
     '        write_job_json(jobs_dir / f"{job_id}.json", {"id": str(job_id), "recordKey": key, "state": "RUNNING", "executionVersion": 2}, 0o600)',
+    '    recent = set(range(12, 62))',
     '    with patch("__main__.run_cmd", return_value=(1, "", "accounting unavailable")):',
-    '        records = job_history(["1"], {"1": f"{1:064x}"})["records"]',
-    '    ids = {record["id"] for record in records}',
-    '    assert len(ids) == 51 and "1" in ids and "11" not in ids',
+    '        for active in (set(), {1}, {1, 11, 12, 61}, {1, 2, 60, 99}):',
+    '            live = {str(job_id): f"{job_id:064x}" for job_id in active}',
+    '            actual = {int(record["id"]) for record in job_history(list(live), live)["records"]}',
+    '            assert actual == recent | (active & set(range(1, 62))), active',
+    '            stale = dict.fromkeys(live, "0" * 64)',
+    '            actual = {int(record["id"]) for record in job_history(list(live), stale)["records"]}',
+    '            assert actual == recent - active, active',
   ].join('\n');
   const python = process.platform === 'win32' ? 'python' : 'python3';
   const result = spawnSync(python, ['-'], { input: testCode, encoding: 'utf8' });
@@ -206,6 +265,15 @@ test('remote snapshots honor Git ignores and reject storage limits before copyin
     '    frozen = Path(create_snapshot(snap_id, "train.py")["snapshotPath"])',
     '    assert (frozen / "train.py").is_file() and (frozen / "tracked.py").is_file()',
     '    assert not (frozen / "ignored.bin").exists()',
+    '    files = snapshot_plan(WORKSPACE_ROOT, git_source=True)',
+    '    for setting, boundary in (("SNAPSHOT_MAX_FILES", len(files)), ("SNAPSHOT_MAX_BYTES", sum(size for _, size in files))):',
+    '        for limit in (boundary, boundary + 1):',
+    '            with patch("__main__." + setting, limit):',
+    '                assert snapshot_plan(WORKSPACE_ROOT, git_source=True) == files, (setting, limit)',
+    '        with patch("__main__." + setting, boundary - 1):',
+    '            try: snapshot_plan(WORKSPACE_ROOT, git_source=True)',
+    '            except ValueError as error: assert "512 MiB" in str(error), (setting, error)',
+    '            else: raise AssertionError(f"Snapshot exceeded {setting}")',
     '    second = "snap-2234567890abcdef"',
     '    with patch("__main__.SNAPSHOT_MAX_BYTES", 2):',
     '        try: create_snapshot(second, "train.py")',
@@ -279,6 +347,12 @@ test('remote run notes persist per owner and retention protects active attempts'
     '        history = job_history(["123"], {"123": key})["records"][0]',
     '        assert history["notes"] == [note] and history["isBest"] is True',
     '    assert not handle_request({"method": "run_best", "params": {**params, "selected": False}})["isBest"]',
+    '    notes = [note]',
+    '    for count, text in enumerate(("fixed", "completed café", "x" * 4000), start=2):',
+    '        entry = {**note, "id": f"note-{count}", "text": text}',
+    '        notes.insert(0, entry)',
+    '        for _ in range(count):',
+    '            assert handle_request({"method": "run_note", "params": {**params, "note": entry}})["notes"] == notes, count',
     '    status_path = WORKSPACE_ROOT / ".hub/job-status" / f"{key}.json"',
     '    now = int(time.time())',
     '    old = now - RUN_RETENTION_SECONDS - 30',
@@ -292,6 +366,21 @@ test('remote run notes persist per owner and retention protects active attempts'
     '    assert run_dir.is_dir()',
     '    prune_finished_runs(set(), {}, now + 10803)',
     '    assert not run_dir.exists() and status_path.exists()',
+    '    checked_at = now + 14404',
+    '    cutoff = checked_at - RUN_RETENTION_SECONDS',
+    '    for index, (state, age_offset, evidence_offset) in enumerate((',
+    '        ("COMPLETED", 0, 0), ("FAILED", -1, -1), ("COMPLETED", 1, 0),',
+    '        ("COMPLETED", 0, 1), ("PREEMPTED", -1, -1), ("RUNNING", -1, -1),',
+    '    )):',
+    '        attempt = run_dir.with_name(f"snap-1234567890abcdef-{index}")',
+    '        attempt.mkdir(mode=0o700)',
+    '        os.utime(attempt, (cutoff + age_offset, cutoff + age_offset))',
+    '        attempt_key = workdir_record_key(attempt)',
+    '        write_job_json(evidence.with_name(f"{attempt_key}.json"), {',
+    '            "id": attempt_key, "jobId": str(index + 1), "state": state, "observedAt": cutoff + evidence_offset,',
+    '        }, 0o600)',
+    '    prune_finished_runs(set(), {}, checked_at)',
+    '    assert {attempt.name for attempt in run_dir.parent.iterdir()} == {f"snap-1234567890abcdef-{i}" for i in range(2, 6)}',
   ].join('\n');
   const python = process.platform === 'win32' ? 'python' : 'python3';
   const result = spawnSync(python, ['-'], { input: testCode, encoding: 'utf8' });
