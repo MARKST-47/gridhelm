@@ -212,6 +212,17 @@ export default function App() {
     [authToken]
   );
 
+  const openFolder = useCallback(async (dirPath: string) => {
+    const res = await postAction('/api/cluster/folder', { path: dirPath });
+    if (res.ok && typeof res.currentDir === 'string') setCurrentDir(res.currentDir);
+  }, [postAction]);
+
+  const selectFile = useCallback(async (path: string) => {
+    const res = await postAction('/api/cluster/files/open', { path });
+    if (!res.ok) showToast(res.error || 'Could not open file');
+    return res.ok;
+  }, [postAction, showToast]);
+
   const updatePresence = useCallback(
     async (panel: PanelId, target: string) => {
       if (!authToken) return;
@@ -335,6 +346,7 @@ export default function App() {
   const pyScripts = state.entries
     .filter((e) => !e.isDir && e.name.endsWith('.py'))
     .map((e) => e.path);
+  const sshDisconnected = state.connection.mode === 'ssh' && !state.connection.sshConnected;
   const reconnect = async () => {
     setReconnecting(true);
     try {
@@ -385,9 +397,9 @@ export default function App() {
         />
 
         <main className="flex-1 min-w-0 p-4 sm:p-6 max-w-[1440px] mx-auto w-full">
-          {(streamInterrupted || (state.connection.mode === 'ssh' && !state.connection.sshConnected)) && (
+          {(streamInterrupted || sshDisconnected) && (
             <div role="status" className="mb-4 flex flex-wrap items-center gap-3 rounded-lg bg-amber-500/10 px-3 py-2 text-sm">
-              <span>Workspace connection interrupted. Open drafts and the last queue are still available.</span>
+              <span>{(sshDisconnected && state.connection.sshError) || 'Workspace connection interrupted.'} Open drafts and the last queue are still available.</span>
               <button type="button" className="glass-btn px-2 py-1 text-xs" onClick={reconnect} disabled={reconnecting}>
                 {reconnecting ? 'Reconnecting…' : 'Reconnect'}
               </button>
@@ -410,17 +422,8 @@ export default function App() {
                   currentDir={currentDir}
                   inspectedSnapshotId={inspectedSnapshotId}
                   onClearInspectedSnapshot={() => setInspectedSnapshotId(null)}
-                  onOpenFolder={async (dirPath) => {
-                    const res = await postAction('/api/cluster/folder', { path: dirPath });
-                    if (res.ok && typeof res.currentDir === 'string') {
-                      setCurrentDir(res.currentDir);
-                    }
-                  }}
-                  onSelectFile={async (path) => {
-                    const res = await postAction('/api/cluster/files/open', { path });
-                    if (!res.ok) showToast(res.error || 'Could not open file');
-                    return res.ok;
-                  }}
+                  onOpenFolder={openFolder}
+                  onSelectFile={selectFile}
                   onCreateFile={async (path) => {
                     const res = await postAction('/api/cluster/files/create', { path, content: '' });
                     if (res.ok) showToast(`Created ${path}`);

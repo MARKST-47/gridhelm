@@ -23,6 +23,12 @@ const runStatusLabels: Record<ExperimentRun['status'], string> = {
   UNKNOWN: 'Unknown',
 };
 
+const comparisonMetrics = [
+  { field: 'trainLoss', label: 'Train Loss', format: (value: number) => value.toFixed(3) },
+  { field: 'perplexity', label: 'Perplexity', format: (value: number) => value.toFixed(2) },
+  { field: 'tokensPerSec', label: 'Throughput', format: (value: number) => value.toLocaleString() + ' tok/s' },
+] as const;
+
 export function ResultsPanel({
   state,
   selectedRunId,
@@ -84,9 +90,9 @@ export function ResultsPanel({
     if (measured.length < 2) return null;
     return {
       minVal: Math.min(...measured.map((r) => r.metrics.valLoss)),
-      minTrain: Math.min(...measured.map((r) => r.metrics.trainLoss)),
-      minPpl: Math.min(...measured.map((r) => r.metrics.perplexity)),
-      maxTput: Math.max(...measured.map((r) => r.metrics.tokensPerSec)),
+      trainLoss: Math.min(...measured.map((r) => r.metrics.trainLoss)),
+      perplexity: Math.min(...measured.map((r) => r.metrics.perplexity)),
+      tokensPerSec: Math.max(...measured.map((r) => r.metrics.tokensPerSec)),
     };
   }, [comparedRuns]);
 
@@ -334,55 +340,24 @@ export function ResultsPanel({
                     );
                   })}
                 </tr>
-                <tr>
-                  <td className="py-2 pr-3 font-sans text-slate-500 dark:text-slate-400">Train Loss</td>
-                  {comparedRuns.map((r) => {
-                    const isBest = r.series.length > 0 && bestMetrics && r.metrics.trainLoss === bestMetrics.minTrain;
-                    return (
-                      <td
-                        key={r.id}
-                        className={`py-2 px-2 ${
+                {comparisonMetrics.map(({ field, label, format }) => (
+                  <tr key={field}>
+                    <td className="py-2 pr-3 font-sans text-slate-500 dark:text-slate-400">{label}</td>
+                    {comparedRuns.map((run) => {
+                      const throughput = field === 'tokensPerSec';
+                      const value = run.metrics[field];
+                      const measured = run.series.length > 0 && (!throughput || value > 0);
+                      const isBest = measured && bestMetrics && value === bestMetrics[field];
+                      return (
+                        <td key={run.id} className={`py-2 px-2 ${throughput ? 'whitespace-nowrap ' : ''}${
                           isBest ? 'text-emerald-600 dark:text-emerald-400 font-semibold' : 'text-slate-700 dark:text-slate-300'
-                        }`}
-                      >
-                        {r.series.length ? r.metrics.trainLoss.toFixed(3) : '—'}
-                      </td>
-                    );
-                  })}
-                </tr>
-                <tr>
-                  <td className="py-2 pr-3 font-sans text-slate-500 dark:text-slate-400">Perplexity</td>
-                  {comparedRuns.map((r) => {
-                    const isBest = r.series.length > 0 && bestMetrics && r.metrics.perplexity === bestMetrics.minPpl;
-                    return (
-                      <td
-                        key={r.id}
-                        className={`py-2 px-2 ${
-                          isBest ? 'text-emerald-600 dark:text-emerald-400 font-semibold' : 'text-slate-700 dark:text-slate-300'
-                        }`}
-                      >
-                        {r.series.length ? r.metrics.perplexity.toFixed(2) : '—'}
-                      </td>
-                    );
-                  })}
-                </tr>
-                <tr>
-                  <td className="py-2 pr-3 font-sans text-slate-500 dark:text-slate-400">Throughput</td>
-                  {comparedRuns.map((r) => {
-                    const measured = r.series.length > 0 && r.metrics.tokensPerSec > 0;
-                    const isBest = measured && bestMetrics && r.metrics.tokensPerSec === bestMetrics.maxTput;
-                    return (
-                      <td
-                        key={r.id}
-                        className={`py-2 px-2 whitespace-nowrap ${
-                          isBest ? 'text-emerald-600 dark:text-emerald-400 font-semibold' : 'text-slate-700 dark:text-slate-300'
-                        }`}
-                      >
-                        {measured ? r.metrics.tokensPerSec.toLocaleString() + ' tok/s' : '—'}
-                      </td>
-                    );
-                  })}
-                </tr>
+                        }`}>
+                          {measured ? format(value) : '—'}
+                        </td>
+                      );
+                    })}
+                  </tr>
+                ))}
                 <tr>
                   <td className="py-2 pr-3 font-sans text-slate-500 dark:text-slate-400">Duration</td>
                   {comparedRuns.map((r) => (

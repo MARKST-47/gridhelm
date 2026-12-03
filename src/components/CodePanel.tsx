@@ -97,7 +97,9 @@ export function CodePanel({
   onCopyShareLink,
 }: CodePanelProps) {
   const activeFile = state.activeFile;
-  const unsupportedConflict = Boolean(activeFile && state.conflictPaths.includes(activeFile.path) && !activeFile.hasConflict);
+  const dirtyPaths = useMemo(() => new Set(state.dirtyPaths), [state.dirtyPaths]);
+  const conflictPaths = useMemo(() => new Set(state.conflictPaths), [state.conflictPaths]);
+  const unsupportedConflict = Boolean(activeFile && conflictPaths.has(activeFile.path) && !activeFile.hasConflict);
   const rebase = activeFile?.rebaseConflict;
   const currentLabel = rebase ? 'Upstream / Rebase Base' : rebase === false ? 'Current Branch' : 'Left Version';
   const incomingLabel = rebase ? 'My Commit' : rebase === false ? 'Incoming Change' : 'Right Version';
@@ -145,7 +147,7 @@ export function CodePanel({
   const [localSyncStatus, setLocalSyncStatus] = useState<string | null>(null);
 
   const syncBusyRef = useRef(false);
-  const currentSyncRef = useRef({ entries: state.entries, conflictPaths: state.conflictPaths, onSaveFile });
+  const currentSyncRef = useRef({ entries: state.entries, conflictPaths, onSaveFile });
 
   useEffect(() => {
     setCommitSelection(null);
@@ -154,14 +156,14 @@ export function CodePanel({
   useEffect(() => {
     setCommitSelection((selection) => {
       if (!selection) return selection;
-      const remaining = selection.paths.filter((path) => state.dirtyPaths.includes(path));
+      const remaining = selection.paths.filter((path) => dirtyPaths.has(path));
       return remaining.length === selection.paths.length ? selection : { ...selection, paths: remaining };
     });
-  }, [state.dirtyPaths]);
+  }, [dirtyPaths]);
 
   useEffect(() => {
-    currentSyncRef.current = { entries: state.entries, conflictPaths: state.conflictPaths, onSaveFile };
-  }, [state.entries, state.conflictPaths, onSaveFile]);
+    currentSyncRef.current = { entries: state.entries, conflictPaths, onSaveFile };
+  }, [state.entries, conflictPaths, onSaveFile]);
 
   useEffect(() => {
     if (activeFile?.hasConflict) {
@@ -188,7 +190,7 @@ export function CodePanel({
       try {
         for (const entry of entries) {
           if (stopped) break;
-          if (entry.isDir || conflictPaths.includes(entry.path)) continue;
+          if (entry.isDir || conflictPaths.has(entry.path)) continue;
           const fh = await getLocalFileHandle(root, entry.path);
           if (stopped) break;
           if (!fh) continue;
@@ -250,9 +252,72 @@ export function CodePanel({
   const isDirtyEditor = Boolean(edit);
   const hasUncommittedChanges = activeFile ? activeFile.content !== activeFile.headContent : false;
   const dirtyFilesCount = state.dirtyPaths.length;
-  const changedPaths = Array.from(new Set(state.dirtyPaths));
-  const selectedCommitPaths = commitSelection?.scope === commitScope
-    ? commitSelection.paths.filter((path) => changedPaths.includes(path)) : [];
+  const selectedCommitPaths = useMemo(() => commitSelection?.scope === commitScope
+    ? commitSelection.paths.filter((path) => dirtyPaths.has(path)) : [], [commitSelection, commitScope, dirtyPaths]);
+  const commitFileChoices = useMemo(() => {
+    const selectedCommitPathSet = new Set(selectedCommitPaths);
+    return Array.from(dirtyPaths, (path) => (
+      <label key={path} className="flex items-center gap-2 px-2 py-1.5 text-xs">
+        <input
+          type="checkbox"
+          checked={selectedCommitPathSet.has(path)}
+          onChange={(event) => {
+            const checked = event.target.checked;
+            setCommitSelection({ scope: commitScope, paths: checked
+              ? [...selectedCommitPaths, path] : selectedCommitPaths.filter((selected) => selected !== path) });
+          }}
+        />
+        <span className="font-mono break-all">{path}</span>
+      </label>
+    ));
+  }, [commitScope, dirtyPaths, selectedCommitPaths]);
+
+  const activePath = activeFile?.path;
+  const fileRows = useMemo(() => state.entries.map((entry) => {
+    if (entry.isDir) {
+      return (
+        <button
+          key={entry.path}
+          type="button"
+          onClick={() => onOpenFolder(entry.path)}
+          className="w-full flex items-center justify-between px-2.5 py-2 rounded-lg text-xs text-slate-700 dark:text-slate-300 hover:bg-slate-900/[0.04] dark:hover:bg-white/[0.04] cursor-pointer"
+        >
+          <span className="flex items-center gap-2 min-w-0">
+            <Folder className="w-3.5 h-3.5 shrink-0 text-blue-600 dark:text-blue-400" />
+            <span className="truncate font-mono">{entry.name}/</span>
+          </span>
+        </button>
+      );
+    }
+
+    const selected = activePath === entry.path;
+    const isDirty = dirtyPaths.has(entry.path);
+    const isConflict = conflictPaths.has(entry.path);
+    return (
+      <button
+        key={entry.path}
+        type="button"
+        onClick={() => onSelectFile(entry.path)}
+        className={`w-full flex items-center justify-between px-2.5 py-2 rounded-lg text-xs transition-colors cursor-pointer ${
+          selected
+            ? 'bg-blue-600/10 text-blue-700 dark:bg-blue-500/15 dark:text-blue-300 font-medium'
+            : 'text-slate-700 dark:text-slate-300 hover:bg-slate-900/[0.04] dark:hover:bg-white/[0.04]'
+        }`}
+      >
+        <span className="flex items-center gap-2 min-w-0">
+          <FileCode2 className="w-3.5 h-3.5 shrink-0 opacity-75" />
+          <span className="truncate font-mono">{entry.name}</span>
+        </span>
+        <span className="font-mono text-[11px] shrink-0">
+          {isConflict ? (
+            <span className="text-amber-600 dark:text-amber-400 font-semibold">!</span>
+          ) : isDirty ? (
+            <span className="text-blue-600 dark:text-blue-400 font-semibold">M</span>
+          ) : null}
+        </span>
+      </button>
+    );
+  }), [state.entries, activePath, dirtyPaths, conflictPaths, onOpenFolder, onSelectFile]);
 
   const selfId = state.connection.user.replace(/[^a-zA-Z0-9_-]/g, '').toLowerCase();
   const concurrentViewer = activeFile
@@ -269,29 +334,17 @@ export function CodePanel({
     ? state.snapshots.find((s) => s.id === inspectedSnapshotId) || null
     : null;
 
+  const headContent = activeFile?.headContent;
   const diffRows = useMemo(() => {
-    if (!activeFile) return [];
-    const oldLines = activeFile.headContent.split('\n');
+    if (viewMode !== 'diff' || headContent === undefined) return [];
+    const oldLines = headContent.split('\n');
     const newLines = draft.split('\n');
-    const maxLen = Math.max(oldLines.length, newLines.length);
-    const rows: {
-      lineNo: number;
-      oldText: string;
-      newText: string;
-      changed: boolean;
-    }[] = [];
-    for (let i = 0; i < maxLen; i++) {
-      const o = oldLines[i] ?? '';
-      const n = newLines[i] ?? '';
-      rows.push({
-        lineNo: i + 1,
-        oldText: o,
-        newText: n,
-        changed: o !== n,
-      });
-    }
-    return rows;
-  }, [activeFile, draft]);
+    return Array.from({ length: Math.max(oldLines.length, newLines.length) }, (_, index) => {
+      const oldText = oldLines[index] ?? '';
+      const newText = newLines[index] ?? '';
+      return { lineNo: index + 1, oldText, newText, changed: oldText !== newText };
+    });
+  }, [viewMode, headContent, draft]);
 
   const handleSave = async (force = false) => {
     if (!activeFile || !edit || saving || unsupportedConflict) return;
@@ -355,7 +408,8 @@ export function CodePanel({
         : '.'
       : null;
 
-  const linesCount = Math.max(1, draft.split('\n').length);
+  const linesCount = viewMode === 'editor' && activeFile ? draft.split('\n').length : 0;
+  const lineNumbers = useMemo(() => Array.from({ length: linesCount }, (_, index) => index + 1).join('\n'), [linesCount]);
 
   return (
     <div className="space-y-4">
@@ -506,21 +560,8 @@ export function CodePanel({
             </summary>
             <fieldset className="absolute right-0 z-20 mt-1 w-64 max-h-64 overflow-y-auto rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-[#1D2535] p-2 shadow-md" disabled={committing}>
               <legend className="sr-only">Choose files to commit</legend>
-              {changedPaths.map((path) => (
-                <label key={path} className="flex items-center gap-2 px-2 py-1.5 text-xs">
-                  <input
-                    type="checkbox"
-                    checked={selectedCommitPaths.includes(path)}
-                    onChange={(event) => {
-                      const checked = event.target.checked;
-                      setCommitSelection({ scope: commitScope, paths: checked
-                        ? [...selectedCommitPaths, path] : selectedCommitPaths.filter((selected) => selected !== path) });
-                    }}
-                  />
-                  <span className="font-mono break-all">{path}</span>
-                </label>
-              ))}
-              {changedPaths.length === 0 && <p className="px-2 py-1.5 text-xs">No changed files</p>}
+              {commitFileChoices}
+              {dirtyPaths.size === 0 && <p className="px-2 py-1.5 text-xs">No changed files</p>}
             </fieldset>
           </details>
           <input
@@ -603,51 +644,7 @@ export function CodePanel({
               </button>
             )}
 
-            {state.entries.map((entry) => {
-              if (entry.isDir) {
-                return (
-                  <button
-                    key={entry.path}
-                    type="button"
-                    onClick={() => onOpenFolder(entry.path)}
-                    className="w-full flex items-center justify-between px-2.5 py-2 rounded-lg text-xs text-slate-700 dark:text-slate-300 hover:bg-slate-900/[0.04] dark:hover:bg-white/[0.04] cursor-pointer"
-                  >
-                    <span className="flex items-center gap-2 min-w-0">
-                      <Folder className="w-3.5 h-3.5 shrink-0 text-blue-600 dark:text-blue-400" />
-                      <span className="truncate font-mono">{entry.name}/</span>
-                    </span>
-                  </button>
-                );
-              }
-
-              const selected = activeFile?.path === entry.path;
-              const isDirty = state.dirtyPaths.includes(entry.path);
-              const isConflict = state.conflictPaths.includes(entry.path);
-              return (
-                <button
-                  key={entry.path}
-                  type="button"
-                  onClick={() => onSelectFile(entry.path)}
-                  className={`w-full flex items-center justify-between px-2.5 py-2 rounded-lg text-xs transition-colors cursor-pointer ${
-                    selected
-                      ? 'bg-blue-600/10 text-blue-700 dark:bg-blue-500/15 dark:text-blue-300 font-medium'
-                      : 'text-slate-700 dark:text-slate-300 hover:bg-slate-900/[0.04] dark:hover:bg-white/[0.04]'
-                  }`}
-                >
-                  <span className="flex items-center gap-2 min-w-0">
-                    <FileCode2 className="w-3.5 h-3.5 shrink-0 opacity-75" />
-                    <span className="truncate font-mono">{entry.name}</span>
-                  </span>
-                  <span className="font-mono text-[11px] shrink-0">
-                    {isConflict ? (
-                      <span className="text-amber-600 dark:text-amber-400 font-semibold">!</span>
-                    ) : isDirty ? (
-                      <span className="text-blue-600 dark:text-blue-400 font-semibold">M</span>
-                    ) : null}
-                  </span>
-                </button>
-              );
-            })}
+            {fileRows}
 
             {state.entries.length === 0 && (
               <p className="px-2 py-4 text-xs text-slate-400 dark:text-slate-500">
@@ -819,10 +816,8 @@ export function CodePanel({
 
               {viewMode === 'editor' && (
                 <div className="flex flex-1 min-h-[380px] max-h-[500px] overflow-auto bg-white/50 dark:bg-[#0B0F17]/60 font-mono text-xs leading-6">
-                  <div className="py-3 px-3 text-right select-none text-slate-400 dark:text-slate-600 border-r border-slate-900/[0.06] dark:border-white/[0.06] tabular-nums">
-                    {Array.from({ length: linesCount }).map((_, idx) => (
-                      <div key={idx}>{idx + 1}</div>
-                    ))}
+                  <div aria-hidden="true" className="py-3 px-3 text-right select-none whitespace-pre text-slate-400 dark:text-slate-600 border-r border-slate-900/[0.06] dark:border-white/[0.06] tabular-nums">
+                    {lineNumbers}
                   </div>
                   <textarea
                     aria-label={`Code editor for ${activeFile.path}`}
