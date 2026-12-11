@@ -11,7 +11,7 @@ const workspaceLimits = { files: 100_000, bytes: 4 * 1024 * 1024 * 1024 };
 
 function excluded(relativePath: string): boolean {
   return isProtectedGitPath(relativePath) || relativePath.toLowerCase().split('/').some(
-    (name) => ['data', 'checkpoints', '__pycache__', 'node_modules'].includes(name) || /^\.env(?:\.|$)/.test(name),
+    (name) => ['data', 'checkpoints', '__pycache__', 'node_modules'].includes(name),
   );
 }
 
@@ -60,6 +60,7 @@ interface CopyLimits {
 export function prepareLocalSnapshot(rootDir: string, gitCandidates?: string[], limits: CopyLimits = snapshotLimits) {
   const files: SnapshotFile[] = [];
   let totalBytes = 0;
+  const verifiedDirs = new Set<string>();
   const candidates = gitCandidates ? new Set(gitCandidates) : walk(rootDir, '', excluded);
   for (const relative of candidates) {
     if (excluded(relative) || validateWorkspacePath(relative).join('/') !== relative) continue;
@@ -69,11 +70,14 @@ export function prepareLocalSnapshot(rootDir: string, gitCandidates?: string[], 
     const segments = relative.split('/');
     for (const [index, segment] of segments.entries()) {
       source = path.join(source, segment);
+      const isDirSegment = index < segments.length - 1;
+      if (isDirSegment && verifiedDirs.has(source)) continue;
       stat = fs.lstatSync(source, { throwIfNoEntry: false });
-      if (!stat || stat.isSymbolicLink() || (index < segments.length - 1 && !stat.isDirectory())) {
+      if (!stat || stat.isSymbolicLink() || (isDirSegment && !stat.isDirectory())) {
         stat = undefined;
         break;
       }
+      if (isDirSegment) verifiedDirs.add(source);
     }
     if (!stat?.isFile()) continue;
     totalBytes += stat.size;
@@ -113,7 +117,7 @@ export function copyLocalSnapshot(rootDir: string, targetDir: string, manifest: 
     const dstPath = path.join(targetDir, file.relative);
     fs.mkdirSync(path.dirname(dstPath), { recursive: true, mode: 0o700 });
     fs.copyFileSync(srcPath, dstPath, fs.constants.COPYFILE_EXCL);
-    if (fs.statSync(dstPath).size !== file.size) {
+    if (fs.lstatSync(dstPath).size !== file.size) {
       throw new Error('Snapshot source changed during copying. Retry after writes finish.');
     }
   }

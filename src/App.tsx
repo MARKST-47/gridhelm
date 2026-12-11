@@ -1,6 +1,5 @@
 import { lazy, Suspense, useCallback, useEffect, useRef, useState } from 'react';
 import type { EditorDraft } from './components/CodePanel';
-import { AnimatePresence, motion } from 'motion/react';
 import type { ClusterState, ConnectionInfo, EditMode, GitPushTarget, PanelId, SlurmJob } from './types/cluster';
 import { LoginScreen } from './components/LoginScreen';
 import { TopBar } from './components/TopBar';
@@ -66,9 +65,17 @@ export default function App() {
 
   const prevJobStatesRef = useRef<Map<string, string>>(new Map());
   const toastTimerRef = useRef<number | null>(null);
+  const notificationsRef = useRef(notificationsEnabled);
+  notificationsRef.current = notificationsEnabled;
   const draftWorkspace = useRef<string | null>(null);
   const inactiveDrafts = useRef(new Map<string, Map<string, EditorDraft>>());
   const hasDrafts = drafts.size > 0 || inactiveDrafts.current.size > 0;
+
+  useEffect(() => {
+    return () => {
+      if (toastTimerRef.current) window.clearTimeout(toastTimerRef.current);
+    };
+  }, []);
 
   useEffect(() => {
     if (!hasDrafts) return;
@@ -102,7 +109,7 @@ export default function App() {
         if (prev && prev !== job.state && ['RUNNING', 'COMPLETED', 'FAILED'].includes(job.state)) {
           const msg = `Job #${job.id} (${job.name}) ${job.state === 'RUNNING' ? 'started' : job.state.toLowerCase()}`;
           showToast(msg);
-          if (notificationsEnabled && 'Notification' in window && Notification.permission === 'granted') {
+          if (notificationsRef.current && 'Notification' in window && Notification.permission === 'granted') {
             new Notification('GridHelm', { body: msg });
           }
         }
@@ -110,7 +117,7 @@ export default function App() {
       }
       setState(next);
     },
-    [notificationsEnabled, showToast]
+    [showToast]
   );
 
   useEffect(() => {
@@ -165,7 +172,17 @@ export default function App() {
         }
         if (!controller.signal.aborted) {
           setStreamInterrupted(true);
-          await new Promise((resolve) => window.setTimeout(resolve, 1500));
+          await new Promise<void>((resolve) => {
+            const onAbort = () => {
+              window.clearTimeout(timer);
+              resolve();
+            };
+            const timer = window.setTimeout(() => {
+              controller.signal.removeEventListener('abort', onAbort);
+              resolve();
+            }, 1500);
+            controller.signal.addEventListener('abort', onAbort, { once: true });
+          });
         }
       }
     }
@@ -313,7 +330,7 @@ export default function App() {
     showToast(!notificationsEnabled ? 'In-app job alerts enabled' : 'Job alerts muted');
   };
 
-  const handleJumpToSnapshot = async (snapshotId: string) => {
+  const handleJumpToSnapshot = (snapshotId: string) => {
     setInspectedSnapshotId(snapshotId);
     setActivePanel('code');
     showToast(`Inspecting frozen code snapshot ${snapshotId}`);
@@ -406,14 +423,7 @@ export default function App() {
             </div>
           )}
           <Suspense fallback={<p role="status" className="text-sm text-slate-500 dark:text-slate-400">Loading workspace…</p>}>
-          <AnimatePresence mode="wait">
-            <motion.div
-              key={activePanel}
-              initial={{ opacity: 0, y: 6 }}
-              animate={{ opacity: 1, y: 0 }}
-              exit={{ opacity: 0, y: -4 }}
-              transition={{ duration: 0.17, ease: [0.16, 1, 0.3, 1] }}
-            >
+            <div key={activePanel} className="animate-panel-in">
               {activePanel === 'code' && (
                 <CodePanel
                   state={state}
@@ -482,8 +492,8 @@ export default function App() {
                       return;
                     }
                     const { target } = preview;
-                    const destination = `${target.remote}/${target.destination.slice('refs/heads/'.length)}`;
-                    if (!window.confirm(`Push ${target.source.slice('refs/heads/'.length)} to ${destination}?`)) return;
+                    const destination = `${target.remote}/${target.destination.replace(/^refs\/heads\//, '')}`;
+                    if (!window.confirm(`Push ${target.source.replace(/^refs\/heads\//, '')} to ${destination}?`)) return;
                     const res = await postAction('/api/cluster/git/push', { target });
                     if (res.ok) showToast(res.warning || `Pushed to ${destination}`);
                     else showToast(res.error || 'Push failed');
@@ -495,24 +505,40 @@ export default function App() {
               {activePanel === 'jobs' && (
                 <JobsPanel
                   state={state}
-                  authToken={authToken}
                   selectedJobId={selectedJobId}
                   onSelectJob={(id) => {
                     setSelectedJobId(id);
                     updatePresence('jobs', `Job #${id}`);
                   }}
                   onCancelJob={async ({ id, recordKey }) => {
-                    const res = await postAction(`/api/cluster/jobs/${id}/cancel`, { recordKey: recordKey ?? null });
+                    const res = await postAction(`/api/cluster/jobs/${encodeURIComponent(id)}/cancel`, { recordKey: recordKey ?? null });
                     showToast(res.ok ? res.warning || `Cancellation requested for job #${id}` : res.error || `Could not cancel job #${id}`);
                   }}
                   onResubmitJob={async ({ id, recordKey }) => {
-                    const res = await postAction(`/api/cluster/jobs/${id}/resubmit`, { recordKey: recordKey ?? null });
+                    const res = await postAction(`/api/cluster/jobs/${encodeURIComponent(id)}/resubmit`, { recordKey: recordKey ?? null });
                     if (!res.ok || !res.job?.id) {
                       showToast(res.error || `Could not confirm resubmission of job #${id}`);
                       return;
                     }
                     setSelectedJobId(res.job.id);
                     showToast(`Resubmitted as job #${res.job.id}${res.warning ? '. ' + res.warning : ''}`);
+                  }}
+                  onDiagnose={async (jobId, question, signal) => {
+                    if (!authToken) return { error: 'Not authenticated' };
+                    const res = await fetch('/api/diagnose', {
+                      method: 'POST',
+                      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${authToken}` },
+                      body: JSON.stringify({ jobId, question: question || undefined }),
+                      signal,
+                    });
+                    if (res.status === 401) {
+                      setAuthToken(null);
+                      setState(null);
+                      return { error: 'Session expired' };
+                    }
+                    const data = await res.json().catch(() => null);
+                    if (!res.ok || !data) return { error: data?.error || 'Failure analysis failed.' };
+                    return { category: data.category, analysis: data.analysis };
                   }}
                   onCloneJob={(job) => {
                     setCloneSourceJob(job);
@@ -535,7 +561,7 @@ export default function App() {
                   }}
                   onToggleBest={async ({ id, recordKey, isBest }) => {
                     try {
-                      const result = await postAction(`/api/cluster/runs/${id}/best`, { recordKey, selected: !isBest });
+                      const result = await postAction(`/api/cluster/runs/${encodeURIComponent(id)}/best`, { recordKey, selected: !isBest });
                       showToast(result.ok ? 'Updated best run selection' : result.error || 'Could not save the best-run selection.');
                     } catch {
                       showToast('Could not save the best-run selection.');
@@ -543,7 +569,7 @@ export default function App() {
                   }}
                   onAddNote={async ({ id, recordKey }, text) => {
                     try {
-                      const result = await postAction(`/api/cluster/runs/${id}/note`, { text, recordKey });
+                      const result = await postAction(`/api/cluster/runs/${encodeURIComponent(id)}/note`, { text, recordKey });
                       showToast(result.ok ? 'Saved run note' : result.error || 'Could not save the run note.');
                       return result.ok;
                     } catch {
@@ -574,8 +600,7 @@ export default function App() {
                   }}
                 />
               )}
-            </motion.div>
-          </AnimatePresence>
+            </div>
           </Suspense>
         </main>
       </div>
@@ -619,19 +644,14 @@ export default function App() {
       )}
 
       {/* Floating Toast */}
-      <AnimatePresence>
-        {toast && (
-          <motion.div
-            initial={{ opacity: 0, y: 12, scale: 0.96 }}
-            animate={{ opacity: 1, y: 0, scale: 1 }}
-            exit={{ opacity: 0, y: 8, scale: 0.96 }}
-            transition={{ duration: 0.18, ease: [0.16, 1, 0.3, 1] }}
-            className="fixed bottom-5 right-5 z-50 glass-surface rounded-xl px-4 py-2.5 text-xs font-medium text-slate-900 dark:text-white shadow-lg"
-          >
-            {toast}
-          </motion.div>
-        )}
-      </AnimatePresence>
+      {toast && (
+        <div
+          role="status"
+          className="fixed bottom-5 right-5 z-50 glass-surface rounded-xl px-4 py-2.5 text-xs font-medium text-slate-900 dark:text-white shadow-lg animate-toast-in"
+        >
+          {toast}
+        </div>
+      )}
     </div>
   );
 }

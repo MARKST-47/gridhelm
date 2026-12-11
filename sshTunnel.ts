@@ -61,7 +61,22 @@ export function startMlflowTunnel(sshOptions: string[], target: string, masterSo
     if (closing) return closing;
     closed = true;
     closing = Promise.resolve().then(async () => {
-      child?.kill();
+      if (child && child.exitCode === null && child.signalCode === null) {
+        child.kill('SIGTERM');
+        await new Promise<void>((resolve) => {
+          const timer = setTimeout(() => {
+            try {
+              if (child.exitCode === null && child.signalCode === null) child.kill('SIGKILL');
+            } catch {}
+            resolve();
+          }, 1500);
+          timer.unref();
+          child.once('exit', () => {
+            clearTimeout(timer);
+            resolve();
+          });
+        });
+      }
       if (directory) fs.rmSync(directory, { recursive: true, force: true });
       if (masterSocket && forward) {
         await forwardRequest?.catch(() => {});

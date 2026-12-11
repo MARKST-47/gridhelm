@@ -8,7 +8,7 @@ import { execFile, spawn, type ChildProcess, type ChildProcessWithoutNullStreams
 import { promisify } from 'util';
 import { pathToFileURL } from 'node:url';
 import dotenv from 'dotenv';
-import { isLocalRequest, resolveLocalWorkspaceRoot, resolveWorkspacePath, validateWorkspacePath } from './workspaceSecurity.ts';
+import { isLocalRequest, isProtectedSecretSegment, resolveLocalWorkspaceRoot, resolveWorkspacePath, validateWorkspacePath } from './workspaceSecurity.ts';
 import { CommitBranchChanged, CommitError, CommitInterrupted, commitReviewedPaths, isProtectedGitPath, readGitChanges } from './gitWorkspace.ts';
 import { copyLocalSnapshot, enforceLocalSnapshotBudget, localGitSnapshotCandidates, prepareLocalSnapshot, removeLocalCopy } from './localSnapshot.ts';
 import { makeSlurmScript, parseJobRequest } from './slurm.ts';
@@ -77,12 +77,16 @@ app.use((req, res, next) => {
   if (req.path.startsWith('/api/')) res.setHeader('Cache-Control', 'no-store');
   next();
 });
-app.use(express.json({ limit: '2mb' }));
+app.use(express.json({ limit: '4mb' }));
 
 const SAFE_HOST_RE = /^[a-zA-Z0-9_][a-zA-Z0-9._-]*$/;
 const SAFE_USER_RE = /^[a-zA-Z0-9_][a-zA-Z0-9._-]*$/;
 const SAFE_JUMP_RE = /^[a-zA-Z0-9_][a-zA-Z0-9._@-]*$/;
 const SAFE_BRANCH_RE = /^[a-zA-Z0-9_][a-zA-Z0-9._/-]*$/;
+const MAX_SESSIONS = 32;
+const MAX_SSE_CLIENTS_PER_SESSION = 16;
+const CASE_INSENSITIVE_FS = process.platform === 'darwin' || process.platform === 'win32';
+const normalizeFsPath = (value: string) => (CASE_INSENSITIVE_FS ? value.toLowerCase() : value);
 
 const BLOCKED_LOCAL_PREFIXES = new Set([
   '/bin',
@@ -97,9 +101,20 @@ const BLOCKED_LOCAL_PREFIXES = new Set([
   '/sys',
   '/usr',
   '/var/run',
+  '/System',
+  '/Library',
+  '/Applications',
+  '/private/var',
+  ...(process.platform === 'win32'
+    ? [process.env.SystemRoot || 'C:\\Windows', 'C:\\Program Files', 'C:\\Program Files (x86)', 'C:\\ProgramData']
+    : []),
 ].flatMap((directory) => {
   const absolute = path.resolve(directory);
-  try { return [absolute, fs.realpathSync.native(absolute)]; } catch { return [absolute]; }
+  try {
+    return [normalizeFsPath(absolute), normalizeFsPath(fs.realpathSync.native(absolute))];
+  } catch {
+    return [normalizeFsPath(absolute)];
+  }
 }));
 
 const IGNORED_DIRS = new Set(['.git', '__pycache__', 'checkpoints', '.venv', '.hub', 'node_modules']);
@@ -241,11 +256,16 @@ function detectLanguage(filePath: string): WorkspaceFile['language'] {
   return 'text';
 }
 
+function nowTimeLabel(ms?: number): string {
+  return (ms !== undefined ? new Date(ms) : new Date()).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+}
+
 function isAllowedLocalRoot(absPath: string): boolean {
   const normalized = path.resolve(absPath);
   if (normalized === path.parse(normalized).root) return false;
+  const cmp = normalizeFsPath(normalized);
   for (const blocked of BLOCKED_LOCAL_PREFIXES) {
-    if (normalized === blocked || normalized.startsWith(blocked + path.sep)) {
+    if (cmp === blocked || cmp.startsWith(blocked + path.sep)) {
       return false;
     }
   }
@@ -337,7 +357,15 @@ function requestLocalJobCancellation(record: LocalJobProc): boolean {
   return true;
 }
 
-function publishLocalJob(rootDir: string, job: SlurmJob, run?: ExperimentRun) {
+const pendingLocalPublishes = new Map<string, { rootDir: string; job: SlurmJob; run?: ExperimentRun; timer: NodeJS.Timeout }>();
+
+function flushLocalJobPublish(rootDir: string, job: SlurmJob, run?: ExperimentRun) {
+  const key = rootDir + '\0' + job.id;
+  const queued = pendingLocalPublishes.get(key);
+  if (queued) {
+    clearTimeout(queued.timer);
+    pendingLocalPublishes.delete(key);
+  }
   for (const session of sessions.values()) {
     if (session.mode !== 'local' || session.state.connection.worktreePath !== rootDir || session.state.connection.user !== job.user) continue;
     if (!session.state.jobs.some((entry) => entry.id === job.id)) session.state.jobs.unshift(job);
@@ -356,6 +384,26 @@ function publishLocalJob(rootDir: string, job: SlurmJob, run?: ExperimentRun) {
     }
     broadcastState(session);
   }
+}
+
+function publishLocalJob(rootDir: string, job: SlurmJob, run?: ExperimentRun, immediate = false) {
+  if (immediate) {
+    flushLocalJobPublish(rootDir, job, run);
+    return;
+  }
+  const key = rootDir + '\0' + job.id;
+  const existing = pendingLocalPublishes.get(key);
+  if (existing) {
+    existing.job = job;
+    if (run) existing.run = run;
+    return;
+  }
+  const timer = setTimeout(() => {
+    const item = pendingLocalPublishes.get(key);
+    if (item) flushLocalJobPublish(item.rootDir, item.job, item.run);
+  }, 80);
+  timer.unref();
+  pendingLocalPublishes.set(key, { rootDir, job, run, timer });
 }
 
 function callAgent(session: SessionContext, method: string, params: Record<string, unknown> = {}): Promise<Record<string, unknown>> {
@@ -426,11 +474,12 @@ function readLocalLogTail(filename: string, maxLines: number): string[] {
 }
 
 function readEditorText(filename: string): string | undefined {
-  const descriptor = fs.openSync(filename, fs.constants.O_RDONLY | fs.constants.O_NONBLOCK);
+  const noFollow = fs.constants.O_NOFOLLOW ?? 0;
+  const descriptor = fs.openSync(filename, fs.constants.O_RDONLY | fs.constants.O_NONBLOCK | noFollow);
   try {
     const stat = fs.fstatSync(descriptor);
     if (!stat.isFile() || stat.size > MAX_EDITOR_BYTES) return undefined;
-    const buffer = Buffer.alloc(MAX_EDITOR_BYTES + 1);
+    const buffer = Buffer.alloc(Math.min(stat.size + 1, MAX_EDITOR_BYTES + 1));
     const read = fs.readSync(descriptor, buffer, 0, buffer.length, 0);
     return read <= MAX_EDITOR_BYTES ? buffer.toString('utf8', 0, read) : undefined;
   } finally {
@@ -444,8 +493,41 @@ function writeJsonSafe(filePath: string, data: unknown) {
   try {
     fs.writeFileSync(temporary, JSON.stringify(data, null, 2), { encoding: 'utf8', flag: 'wx', mode: 0o600 });
     fs.renameSync(temporary, filePath);
-  } finally {
+  } catch (error) {
     fs.rmSync(temporary, { force: true });
+    throw error;
+  }
+}
+
+function writeFileAtomicSafe(filePath: string, data: string | Buffer) {
+  const dir = path.dirname(filePath);
+  fs.mkdirSync(dir, { recursive: true });
+  const existing = fs.lstatSync(filePath, { throwIfNoEntry: false });
+  if (existing?.isSymbolicLink()) {
+    throw new Error('Workspace symbolic links are not supported');
+  }
+  const temporary = path.join(dir, `.gridhelm-${crypto.randomBytes(8).toString('hex')}.tmp`);
+  const mode = existing?.isFile() ? (existing.mode & 0o777) : 0o644;
+  try {
+    fs.writeFileSync(temporary, data, { flag: 'wx', mode });
+    if (existing?.isFile()) {
+      try { fs.chmodSync(temporary, mode); } catch {}
+    }
+    fs.renameSync(temporary, filePath);
+  } catch (error) {
+    fs.rmSync(temporary, { force: true });
+    throw error;
+  }
+}
+
+function appendFileSafe(filePath: string, data: string) {
+  fs.mkdirSync(path.dirname(filePath), { recursive: true });
+  const noFollow = fs.constants.O_NOFOLLOW ?? 0;
+  const fd = fs.openSync(filePath, fs.constants.O_WRONLY | fs.constants.O_APPEND | fs.constants.O_CREAT | noFollow, 0o600);
+  try {
+    fs.writeSync(fd, data, null, 'utf8');
+  } finally {
+    fs.closeSync(fd);
   }
 }
 
@@ -457,16 +539,14 @@ function appendActivityLocal(session: SessionContext, actor: string, action: str
     target,
     targetPanel,
     targetId,
-    timestamp: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }),
+    timestamp: nowTimeLabel(),
   };
   session.state.activities.unshift(event);
   if (session.state.activities.length > 40) {
     session.state.activities = session.state.activities.slice(0, 40);
   }
   if (session.mode === 'local') {
-    const hub = getHubDir(session.state.connection.worktreePath);
-    fs.mkdirSync(hub, { recursive: true });
-    fs.appendFileSync(hubFile(session.state.connection.worktreePath, 'activity.jsonl'), JSON.stringify(event) + '\n', 'utf8');
+    appendFileSafe(hubFile(session.state.connection.worktreePath, 'activity.jsonl'), JSON.stringify(event) + '\n');
   }
 }
 
@@ -487,7 +567,7 @@ function updatePresenceFileLocal(rootDir: string, user: string, panel: PanelId, 
 
 function loadLocalPresence(rootDir: string): TeamMember[] {
   const hub = getHubDir(rootDir);
-  fs.mkdirSync(hub, { recursive: true });
+  if (!fs.existsSync(hub)) return [];
   const team: TeamMember[] = [];
   for (const name of fs.readdirSync(hub)) {
     if (name.startsWith('presence_') && name.endsWith('.json')) {
@@ -579,10 +659,14 @@ function loadLocalRunNotes(rootDir: string, run: ExperimentRun): FileNote[] {
   const directory = hubFile(rootDir, 'run-notes/' + run.id);
   const notes = [...run.notes];
   if (!fs.existsSync(directory)) return notes;
+  const seenIds = new Set(notes.map((item) => item.id));
   for (const file of fs.readdirSync(directory).sort()) {
     if (!/^note-[\w-]+\.json$/.test(file)) continue;
     const note = readJsonSafe<FileNote | null>(path.join(directory, file), null);
-    if (note && note.id + '.json' === file && !notes.some((item) => item.id === note.id)) notes.unshift(note);
+    if (note && note.id + '.json' === file && !seenIds.has(note.id)) {
+      seenIds.add(note.id);
+      notes.unshift(note);
+    }
   }
   return notes;
 }
@@ -711,7 +795,7 @@ function listLocalFolder(rootDir: string, relDir = '.'): FolderEntry[] {
   const dirents = fs.readdirSync(target, { withFileTypes: true });
   const entries: FolderEntry[] = [];
   for (const d of dirents) {
-    if (IGNORED_DIRS.has(d.name) || d.isSymbolicLink()) continue;
+    if (IGNORED_DIRS.has(d.name) || isProtectedSecretSegment(d.name) || d.isSymbolicLink()) continue;
     const full = path.join(target, d.name);
     try {
       const stat = fs.lstatSync(full);
@@ -735,17 +819,19 @@ async function readLocalWorkspaceFile(
   rootDir: string,
   relPath: string,
   user: string,
-  notesByPath = readJsonSafe<Record<string, FileNote[]>>(hubFile(rootDir, 'notes.json'), {})
+  notesByPath = readJsonSafe<Record<string, FileNote[]>>(hubFile(rootDir, 'notes.json'), {}),
+  knownConflictPaths?: string[],
 ): Promise<WorkspaceFile> {
   const target = resolveWorkspacePath(rootDir, relPath);
-  const stat = fs.statSync(target);
+  const stat = fs.lstatSync(target);
   const content = readEditorText(target);
   if (content === undefined) throw new Error('Only regular files up to 2 MB can be opened in the editor');
-  const [headRes, oursRes, theirsRes] = await Promise.all([
+  const mayConflict = knownConflictPaths === undefined || knownConflictPaths.includes(relPath);
+  const [headRes, oursRes] = await Promise.all([
     runExec('git', ['show', 'HEAD:' + relPath], rootDir, false),
-    runExec('git', ['show', ':2:' + relPath], rootDir, false),
-    runExec('git', ['show', ':3:' + relPath], rootDir, false),
+    mayConflict ? runExec('git', ['show', ':2:' + relPath], rootDir, false) : Promise.resolve({ ok: false, stdout: '', stderr: '' }),
   ]);
+  const theirsRes = oursRes.ok ? await runExec('git', ['show', ':3:' + relPath], rootDir, false) : { ok: false, stdout: '', stderr: '' };
   const hasConflict = oursRes.ok && theirsRes.ok;
   const gitDir = hasConflict ? await runExec('git', ['rev-parse', '--absolute-git-dir'], rootDir) : null;
 
@@ -755,7 +841,7 @@ async function readLocalWorkspaceFile(
     language: detectLanguage(relPath),
     content: hasConflict ? oursRes.stdout : content,
     headContent: headRes.ok ? headRes.stdout : content,
-    lastModified: new Date(stat.mtimeMs).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }),
+    lastModified: nowTimeLabel(stat.mtimeMs),
     modifiedBy: user,
     modifiedAtMs: Math.round(stat.mtimeMs),
     sizeBytes: stat.size,
@@ -765,7 +851,7 @@ async function readLocalWorkspaceFile(
       fs.existsSync(path.join(gitDir.stdout, 'rebase-apply', 'rebasing'))
     ) : undefined,
     incomingContent: hasConflict ? theirsRes.stdout : undefined,
-    notes: notesByPath[relPath] || [],
+    notes: Object.hasOwn(notesByPath, relPath) ? notesByPath[relPath] : [],
   };
 }
 
@@ -834,13 +920,20 @@ async function getLocalGitOverview(rootDir: string): Promise<{
   return { currentBranch, branches, dirtyPaths, conflictPaths, commits, incomingUpdate };
 }
 
+let nvidiaSmiUnavailable = false;
+
 async function queryLocalGpus(): Promise<GpuDevice[]> {
+  if (nvidiaSmiUnavailable) return [];
   let gpus: GpuDevice[] = [];
   const smi = await runExec(
     'nvidia-smi',
     ['--query-gpu=index,name,utilization.gpu,memory.used,memory.total,temperature.gpu,power.draw,power.limit', '--format=csv,noheader,nounits'],
     process.cwd()
   );
+  if (!smi.ok && /ENOENT|not found|not recognized/i.test(smi.stderr)) {
+    nvidiaSmiUnavailable = true;
+    return [];
+  }
   if (smi.ok && smi.stdout) {
     gpus = smi.stdout
       .split('\n')
@@ -928,7 +1021,7 @@ async function refreshLocalState(session: SessionContext) {
   const selectedFilePath = session.selectedFilePath;
   const selectionVersion = session.fileSelectionVersion;
   if (selectedFilePath) {
-    const file = await readLocalWorkspaceFile(rootDir, selectedFilePath, session.state.connection.user, hub.notesByPath)
+    const file = await readLocalWorkspaceFile(rootDir, selectedFilePath, session.state.connection.user, hub.notesByPath, git.conflictPaths)
       .catch(() => null);
     if (session.selectedFilePath === selectedFilePath && session.fileSelectionVersion === selectionVersion) {
       session.state.activeFile = file;
@@ -999,10 +1092,10 @@ async function refreshSshSelectedFile(session: SessionContext) {
 }
 
 async function refreshSshQueue(session: SessionContext) {
-  const process = session.sshProcess;
+  const sshProc = session.sshProcess;
   const sequence = (session.queueRefreshSequence ?? 0) + 1;
   session.queueRefreshSequence = sequence;
-  const isCurrent = () => session.sshProcess === process && session.queueRefreshSequence === sequence;
+  const isCurrent = () => session.sshProcess === sshProc && session.queueRefreshSequence === sequence;
   const [sqRes, smiRes] = await Promise.all([
     session.state.connection.windowsWorkspace ? null : callAgent(session, 'squeue').catch(() => null),
     callAgent(session, 'nvidia_smi').catch(() => ({ gpus: [] })),
@@ -1014,7 +1107,7 @@ async function refreshSshQueue(session: SessionContext) {
   } else if (!sqRes?.available || !Array.isArray(sqRes.jobs)) {
     session.state.connection.slurmQueue = observeSlurmQueue(session.state.connection.slurmQueue, false, queueObservedAt);
   } else {
-    session.state.connection.slurmAvailable = Boolean(sqRes.available);
+    session.state.connection.slurmAvailable = true;
     const liveJobs = sqRes.jobs as Array<Record<string, string>>;
     const previous = new Map(session.state.jobs.map((job) => [job.id, job]));
     const jobs: SlurmJob[] = liveJobs.map((j) => ({
@@ -1101,12 +1194,19 @@ async function refreshSshQueue(session: SessionContext) {
       else jobs.push(job);
     }
     session.state.jobs = jobs;
+    const jobsById = new Map(jobs.map((entry) => [entry.id, entry]));
+    if (session.sshLogCursors?.size) {
+      const validKeys = new Set(jobs.map((entry) => entry.recordKey ?? entry.id + ':' + entry.snapshotId));
+      for (const key of session.sshLogCursors.keys()) {
+        if (!validKeys.has(key)) session.sshLogCursors.delete(key);
+      }
+    }
     const owned = matchingRecords.filter((record) => !record.shared && record.snapshot?.id && record.snapshotId);
     session.state.snapshots = [...new Map(owned.map((record) => [record.snapshotId, record.snapshot!])).values()];
     const previousRuns = new Map(session.state.runs.map((run) => [run.id, run]));
     session.state.runs = owned.map((record) => {
       const id = 'slurm-' + record.id;
-      const job = jobs.find((entry) => entry.id === record.id);
+      const job = jobsById.get(record.id);
       const oldJob = previous.get(record.id);
       const previousRun = sameSlurmRecord(oldJob?.recordKey, record.recordKey) ||
         (!oldJob?.recordKey && !record.recordKey && oldJob?.snapshotId === record.snapshotId) ? previousRuns.get(id) : undefined;
@@ -1159,13 +1259,13 @@ async function refreshSshLog(session: SessionContext, jobId = session.focusedJob
   const snapshotId = before?.snapshotId;
   if (!jobId || !snapshotId || snapshotId === 'live-cluster' || before.arrayJob) return;
   const cursors = session.sshLogCursors ??= new Map();
-  const cursorKey = before?.recordKey ?? jobId + ':' + snapshotId;
+  const cursorKey = before.recordKey ?? jobId + ':' + snapshotId;
   const pending = session.sshLogsPending ??= new Set();
   if (pending.has(cursorKey)) return;
   pending.add(cursorKey);
-  const result = await callAgent(session, 'tail_log', { jobId, recordKey: before?.recordKey, cursor: cursors.get(cursorKey), final })
+  const result = await callAgent(session, 'tail_log', { jobId, recordKey: before.recordKey, cursor: cursors.get(cursorKey), final })
     .finally(() => pending.delete(cursorKey));
-  const job = session.state.jobs.find((entry) => entry.id === jobId && entry.snapshotId === snapshotId && entry.recordKey === before?.recordKey);
+  const job = session.state.jobs.find((entry) => entry.id === jobId && entry.snapshotId === snapshotId && entry.recordKey === before.recordKey);
   if (!job) return;
   if (!Array.isArray(result.lines) || (final && typeof result.hasMore !== 'boolean')) {
     throw new Error('The SSH agent returned an invalid log response.');
@@ -1343,8 +1443,10 @@ async function pollSsh(session: SessionContext) {
 function redactJobText(text: string) {
   const plain = text.replace(/\x1b\[[\d;]*m/g, '');
   const redacted = plain
-    .replace(/(?<![\w-])(["']?(?:[\w-]{0,80}(?:TOKEN|PASSWORD|PASSWD|SECRET|API[_-]?KEY|ACCESS[_-]?KEY)[\w-]{0,80}|AUTHORIZATION)["']?[ \t]*[:=][ \t]*)(?:"(?:\\[^\r\n]|[^"\\\r\n])*"?|'(?:\\[^\r\n]|[^'\\\r\n])*'?|(?:Bearer|Basic)[ \t]+\S+|[^\s,;]+)/gi, '$1[redacted]')
-    .replace(/\b(?:hf_[a-z0-9]{16,}|(?:AKIA|ASIA)[A-Z0-9]{16}|gh[pousr]_[a-z0-9]{16,})\b/gi, '[redacted]');
+    .replace(/-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----/g, '[redacted-private-key]')
+    .replace(/(?<![\w-])(["']?(?:[\w-]{0,80}(?:TOKEN|PASSWORD|PASSWD|SECRET|API[_-]?KEY|ACCESS[_-]?KEY|PRIVATE[_-]?KEY|CREDENTIAL|DATABASE[_-]?URL|CONNECTION[_-]?STRING|COOKIE)[\w-]{0,80}|AUTHORIZATION)["']?[ \t]*[:=][ \t]*)(?:"(?:\\[^\r\n]|[^"\\\r\n])*"?|'(?:\\[^\r\n]|[^'\\\r\n])*'?|(?:Bearer|Basic)[ \t]+\S+|[^\s,;]+)/gi, '$1[redacted]')
+    .replace(/\b(?:https?|postgres(?:ql)?|mysql|mongodb(?:\+srv)?|redis|amqp):\/\/([^:@\s/]+):([^@\s/]+)@/gi, (m, _u, _p) => m.replace(/:[^@\s/]+@/, ':[redacted]@'))
+    .replace(/\b(?:hf_[a-z0-9]{16,}|(?:AKIA|ASIA)[A-Z0-9]{16}|gh[pousr]_[a-z0-9]{16,}|sk-(?:proj-|ant-)?[a-zA-Z0-9_-]{20,}|(?:sk|rk)_live_[a-zA-Z0-9]{16,}|AIza[0-9A-Za-z_-]{35}|xox[baprs]-[0-9A-Za-z-]{10,}|eyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,})\b/g, '[redacted]');
   return redacted === plain ? text : redacted;
 }
 
@@ -1384,9 +1486,7 @@ function parseMetricsFromLogLine(line: string, run: ExperimentRun, rootDir?: str
     if (run.series.length > 60) run.series.shift();
 
     if (rootDir) {
-      const file = hubFile(rootDir, 'metrics/' + run.id + '.jsonl');
-      fs.mkdirSync(path.dirname(file), { recursive: true });
-      fs.appendFileSync(file, JSON.stringify(pt) + '\n', 'utf8');
+      appendFileSafe(hubFile(rootDir, 'metrics/' + run.id + '.jsonl'), JSON.stringify(pt) + '\n');
     }
   }
 }
@@ -1412,6 +1512,7 @@ function pruneLocalWorkingCopies(rootDir: string, user: string) {
   const parent = hubFile(rootDir, 'run-work');
   if (!fs.existsSync(index) || !fs.existsSync(parent)) return;
   const active = localJobsByWorkspace.get(rootDir);
+  const activeDirs = new Set([...(active?.values() ?? [])].map((record) => path.basename(record.runDirectory)));
   const cutoff = Date.now() - LOCAL_COPY_RETENTION_MS;
   for (const file of fs.readdirSync(index)) {
     if (!/^job-[a-zA-Z0-9]{6}\.json$/.test(file)) continue;
@@ -1421,7 +1522,7 @@ function pruneLocalWorkingCopies(rootDir: string, user: string) {
       if (!marker || marker.owner !== user || !/^run-[\w-]+$/.test(marker.runId) ||
           !Number.isFinite(marker.completedAt) || marker.completedAt > cutoff || active?.has(marker.jobId)) continue;
       const entry = file.slice(0, -5);
-      if ([...(active?.values() ?? [])].some((record) => path.basename(record.runDirectory) === entry)) continue;
+      if (activeDirs.has(entry)) continue;
       const runFile = hubFile(rootDir, 'runs/' + marker.runId + '.json');
       const uid = process.getuid?.();
       if (uid !== undefined && [metadata, runFile, path.join(parent, entry)].some((filename) => {
@@ -1437,17 +1538,53 @@ function pruneLocalWorkingCopies(rootDir: string, user: string) {
   }
 }
 
+const SAFE_LOCAL_ENV_EXACT = new Set([
+  'PATH', 'HOME', 'USER', 'LOGNAME', 'SHELL', 'LANG', 'TERM', 'TMPDIR', 'TEMP', 'TMP',
+  'USERPROFILE', 'SYSTEMROOT', 'COMSPEC', 'PATHEXT', 'WINDIR', 'NUMBER_OF_PROCESSORS',
+  'VIRTUAL_ENV', 'PYTHONPATH', 'PYTHONHOME', 'PYTHONIOENCODING', 'PYTHONUTF8',
+  'OMP_NUM_THREADS', 'MKL_NUM_THREADS', 'OPENBLAS_NUM_THREADS', 'NUMEXPR_NUM_THREADS',
+  'TORCH_HOME', 'HF_HOME', 'XDG_CACHE_HOME', 'XDG_CONFIG_HOME', 'XDG_DATA_HOME',
+]);
+const SAFE_LOCAL_ENV_PREFIX = /^(?:LC_|CONDA_|CUDA_|NCCL_|PYTORCH_|MLFLOW_TRACKING_|MLFLOW_ALLOW_)/;
+
+function safeLocalJobEnv(rootDir: string, job: SlurmJob, runId: string, runDirectory: string): NodeJS.ProcessEnv {
+  const env: NodeJS.ProcessEnv = {};
+  for (const [key, value] of Object.entries(process.env)) {
+    if (value !== undefined && (SAFE_LOCAL_ENV_EXACT.has(key) || SAFE_LOCAL_ENV_PREFIX.test(key))) {
+      env[key] = value;
+    }
+  }
+  env.GRIDHELM_SNAPSHOT = job.snapshotId;
+  env.GRIDHELM_RUN_ID = runId;
+  env.GRIDHELM_WORKSPACE = rootDir;
+  env.GRIDHELM_RUN_DIRECTORY = runDirectory;
+  env.MLFLOW_TRACKING_URI = process.env.MLFLOW_TRACKING_URI || pathToFileURL(path.join(rootDir, '.mlflow')).href;
+  env.MLFLOW_ALLOW_FILE_STORE = process.env.MLFLOW_ALLOW_FILE_STORE || 'true';
+  return env;
+}
+
 function launchLocalSubprocessJob(session: SessionContext, job: SlurmJob, snapDir: string, runId: string) {
   const rootDir = session.state.connection.worktreePath;
+  const submittedByToken = session.token;
+  const runRecord = session.state.runs.find((run) => run.id === runId);
   const startedAtMs = Date.now();
-  const getRun = () => session.state.runs.find((run) => run.id === runId);
+  const findActiveSession = () => {
+    const direct = sessions.get(submittedByToken);
+    if (direct) return direct;
+    for (const candidate of sessions.values()) {
+      if (candidate.mode === 'local' && candidate.state.connection.worktreePath === rootDir && candidate.state.connection.user === job.user) {
+        return candidate;
+      }
+    }
+    return undefined;
+  };
   let finished = false;
   let metricWriteFailed = false;
   let runDirectory: string | undefined;
 
   const handleLines = (lines: string[]) => {
     if (finished) return;
-    const run = getRun();
+    const run = runRecord;
     for (const raw of lines) {
       const line = formatJobLogLine(raw);
       if (!line) continue;
@@ -1487,7 +1624,7 @@ function launchLocalSubprocessJob(session: SessionContext, job: SlurmJob, snapDi
     if (record?.stopTimer) clearTimeout(record.stopTimer);
     workspaceJobs?.delete(job.id);
     if (workspaceJobs?.size === 0) localJobsByWorkspace.delete(rootDir);
-    const run = getRun();
+    const run = runRecord;
     if (!run) return;
     const totalSec = Math.max(1, Math.round((Date.now() - startedAtMs) / 1000));
     job.runtimeSeconds = totalSec;
@@ -1526,14 +1663,15 @@ function launchLocalSubprocessJob(session: SessionContext, job: SlurmJob, snapDi
           owner: run.user, jobId: job.id, runId, completedAt: Date.now(),
         });
       }
-      if (job.state !== 'CANCELLED') {
-        appendActivityLocal(session, job.user, job.state === 'COMPLETED' ? 'completed job' : 'job failed',
+      const activeSession = findActiveSession();
+      if (job.state !== 'CANCELLED' && activeSession) {
+        appendActivityLocal(activeSession, job.user, job.state === 'COMPLETED' ? 'completed job' : 'job failed',
           '#' + job.id + ' (' + job.name + ')', 'jobs', job.id);
       }
     } catch {
       job.logs.push('[Error] Could not store the local job result.');
     }
-    publishLocalJob(rootDir, job, run);
+    publishLocalJob(rootDir, job, run, true);
   };
 
   let scriptAbs: string;
@@ -1541,7 +1679,7 @@ function launchLocalSubprocessJob(session: SessionContext, job: SlurmJob, snapDi
     pruneLocalWorkingCopies(rootDir, job.user);
     runDirectory = createLocalRunDirectory(rootDir, snapDir);
     scriptAbs = resolveWorkspacePath(runDirectory, job.script);
-    if (!fs.statSync(scriptAbs).isFile()) throw new Error('The snapshot entrypoint is not a regular file.');
+    if (!fs.lstatSync(scriptAbs).isFile()) throw new Error('The snapshot entrypoint is not a regular file.');
   } catch (error) {
     finish(null, null, error instanceof Error ? error.message : 'Could not prepare the job working copy.');
     return;
@@ -1559,24 +1697,16 @@ function launchLocalSubprocessJob(session: SessionContext, job: SlurmJob, snapDi
       cwd: runDirectory,
       shell: false,
       windowsHide: true,
-      env: {
-        ...process.env,
-        GRIDHELM_SNAPSHOT: job.snapshotId,
-        GRIDHELM_RUN_ID: runId,
-        GRIDHELM_WORKSPACE: rootDir,
-        GRIDHELM_RUN_DIRECTORY: runDirectory,
-        MLFLOW_TRACKING_URI: process.env.MLFLOW_TRACKING_URI || pathToFileURL(path.join(rootDir, '.mlflow')).href,
-        MLFLOW_ALLOW_FILE_STORE: process.env.MLFLOW_ALLOW_FILE_STORE || 'true',
-      },
+      env: safeLocalJobEnv(rootDir, job, runId, runDirectory!),
     });
     let workspaceJobs = localJobsByWorkspace.get(rootDir);
     if (!workspaceJobs) {
       workspaceJobs = new Map();
       localJobsByWorkspace.set(rootDir, workspaceJobs);
     }
-    const record = { proc, job, runDirectory: runDirectory!, startedAtMs, submittedBy: session.token, cancellationRequested: false };
+    const record = { proc, job, runDirectory: runDirectory!, startedAtMs, submittedBy: submittedByToken, cancellationRequested: false };
     workspaceJobs.set(job.id, record);
-    publishLocalJob(rootDir, job, getRun());
+    publishLocalJob(rootDir, job, runRecord, true);
     let startupFailed = false;
     proc.once('spawn', () => job.logs.push('Working copy: ' + runDirectory));
     for (const stream of [proc.stdout, proc.stderr]) {
@@ -1728,6 +1858,10 @@ post('/api/auth/login', async (req, res) => {
     res.status(403).json({ error: 'Open the GridHelm link printed in your terminal, then try again.' });
     return;
   }
+  if (sessions.size >= MAX_SESSIONS) {
+    res.status(429).json({ error: 'Too many active sessions. Log out of an existing session and try again.' });
+    return;
+  }
   const { mode, user, host, port, jumpHost, workspacePath, initIfEmpty } = req.body ?? {};
   if (mode !== 'ssh' && mode !== 'local') {
     res.status(400).json({ error: 'Connection mode must be "ssh" or "local".' });
@@ -1836,14 +1970,19 @@ post('/api/auth/login', async (req, res) => {
     session.pollTimer = setInterval(() => {
       if (!session.sseClients.size) return;
       try {
+        let changed = false;
         for (const { job, startedAtMs } of localJobsFor(session)) {
           if (job.state === 'RUNNING') {
             job.runtimeSeconds = Math.round((Date.now() - startedAtMs) / 1000);
             job.runtime = formatDuration(job.runtimeSeconds);
+            changed = true;
           }
         }
-        session.state.team = loadLocalPresence(session.state.connection.worktreePath);
-        broadcastState(session);
+        const nextTeam = loadLocalPresence(session.state.connection.worktreePath);
+        if (changed || JSON.stringify(nextTeam) !== JSON.stringify(session.state.team)) {
+          session.state.team = nextTeam;
+          broadcastState(session);
+        }
       } catch {}
     }, 2000);
 
@@ -1920,6 +2059,10 @@ post('/api/auth/logout', async (req, res) => {
 
 app.get('/api/cluster/events', requireAuth, (req, res) => {
   const session = getCtx(req);
+  if (session.sseClients.size >= MAX_SSE_CLIENTS_PER_SESSION) {
+    res.status(429).json({ error: 'Too many open event streams for this session.' });
+    return;
+  }
   res.setHeader('Content-Type', 'text/event-stream');
   res.setHeader('Connection', 'keep-alive');
   res.flushHeaders();
@@ -1957,7 +2100,7 @@ post('/api/cluster/folder', requireAuth, async (req, res) => {
     } else {
       const rootDir = session.state.connection.worktreePath;
       const target = resolveWorkspacePath(rootDir, nextDir);
-      if (!fs.statSync(target).isDirectory()) throw new Error('Workspace path is not a directory');
+      if (!fs.lstatSync(target).isDirectory()) throw new Error('Workspace path is not a directory');
       session.state.entries = listLocalFolder(rootDir, nextDir);
       session.currentDir = nextDir;
     }
@@ -2015,8 +2158,13 @@ post('/api/cluster/files/create', requireAuth, async (req, res) => {
   }
   const cleanPath = filePath.trim().replace(/^\/+/, '');
   const initialContent = typeof content === 'string' ? content : '';
+  if (Buffer.byteLength(initialContent, 'utf8') > MAX_EDITOR_BYTES) {
+    res.status(413).json({ error: 'Files up to 2 MB can be created in the editor.' });
+    return;
+  }
 
   try {
+    validateWorkspacePath(cleanPath);
     if (session.mode === 'ssh') {
       await callAgent(session, 'write_file', { path: cleanPath, content: initialContent, createOnly: true });
       session.selectedFilePath = cleanPath;
@@ -2051,10 +2199,15 @@ post('/api/cluster/files/save', requireAuth, async (req, res) => {
     res.status(400).json({ error: 'A valid file path, content, and original branch are required.' });
     return;
   }
+  if (Buffer.byteLength(content, 'utf8') > MAX_EDITOR_BYTES) {
+    res.status(413).json({ error: 'Files up to 2 MB can be saved in the editor.' });
+    return;
+  }
   const expectedRevision = force === true ? undefined : expectedMtimeMs;
 
   let release: (() => void) | undefined;
   try {
+    validateWorkspacePath(filePath);
     if (session.mode === 'ssh') {
       const result = await callAgent(session, 'write_branch_file', {
         path: filePath,
@@ -2122,9 +2275,8 @@ post('/api/cluster/files/save', requireAuth, async (req, res) => {
       }
     }
 
-    fs.mkdirSync(path.dirname(target), { recursive: true });
-    fs.writeFileSync(target, content, 'utf8');
-    const savedMtimeMs = Math.round(fs.statSync(target).mtimeMs);
+    writeFileAtomicSafe(target, content);
+    const savedMtimeMs = Math.round(fs.lstatSync(target).mtimeMs);
     const selection = session.fileSelectionVersion;
     await Promise.all([
       getLocalChangedPaths(rootDir).then((changes) => Object.assign(session.state, changes)),
@@ -2149,8 +2301,16 @@ post('/api/cluster/files/save', requireAuth, async (req, res) => {
 post('/api/cluster/files/note', requireAuth, async (req, res) => {
   const session = getCtx(req);
   const { path: filePath, text } = req.body ?? {};
-  if (typeof filePath !== 'string' || typeof text !== 'string' || !text.trim()) {
-    res.status(400).json({ error: 'File path and note text are required' });
+  if (typeof filePath !== 'string' || typeof text !== 'string' || !text.trim() || text.trim().length > 4000) {
+    res.status(400).json({ error: 'File path and a note of 1 to 4,000 characters are required' });
+    return;
+  }
+  let normalizedPath: string;
+  try {
+    normalizedPath = validateWorkspacePath(filePath).join('/');
+    if (!normalizedPath) throw new Error('Invalid workspace path');
+  } catch (err: unknown) {
+    res.status(400).json({ error: err instanceof Error ? err.message : 'Invalid file path' });
     return;
   }
 
@@ -2158,17 +2318,19 @@ post('/api/cluster/files/note', requireAuth, async (req, res) => {
     id: `fn-${Date.now()}`,
     author: session.state.connection.user,
     text: text.trim(),
-    timestamp: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }),
+    timestamp: nowTimeLabel(),
   };
 
   if (session.mode === 'local') {
     const rootDir = session.state.connection.worktreePath;
     const notesFile = hubFile(rootDir, 'notes.json');
     const allNotes = readJsonSafe<Record<string, FileNote[]>>(notesFile, {});
-    allNotes[filePath] = [note, ...(allNotes[filePath] || [])];
-    writeJsonSafe(notesFile, allNotes);
+    const existing = Object.hasOwn(allNotes, normalizedPath) && Array.isArray(allNotes[normalizedPath]) ? allNotes[normalizedPath] : [];
+    const nextNotes = Object.assign(Object.create(null) as Record<string, FileNote[]>, allNotes);
+    nextNotes[normalizedPath] = [note, ...existing];
+    writeJsonSafe(notesFile, nextNotes);
     await refreshLocalState(session);
-  } else if (session.state.activeFile && session.state.activeFile.path === filePath) {
+  } else if (session.state.activeFile && session.state.activeFile.path === normalizedPath) {
     session.state.activeFile.notes = [note, ...(session.state.activeFile.notes || [])];
   }
 
@@ -2185,6 +2347,7 @@ post('/api/cluster/files/resolve', requireAuth, async (req, res) => {
   }
 
   try {
+    validateWorkspacePath(filePath);
     if (isProtectedGitPath(filePath)) throw new Error('Private workspace files cannot be staged through GridHelm.');
     if (session.mode === 'ssh') {
       const result = await callAgent(session, 'resolve_conflict', { path: filePath, resolution });
@@ -2217,7 +2380,7 @@ post('/api/cluster/files/resolve', requireAuth, async (req, res) => {
         try {
           const inputs = ['ours', 'base', 'theirs'].map((name) => path.join(dir, name));
           contents.forEach((content, i) => fs.writeFileSync(inputs[i], content));
-          fs.writeFileSync(target, await gitBytes('merge-file', '--union', '-p', ...inputs));
+          writeFileAtomicSafe(target, await gitBytes('merge-file', '--union', '-p', ...inputs));
         } finally {
           fs.rmSync(dir, { recursive: true, force: true });
         }
@@ -2453,19 +2616,30 @@ post('/api/cluster/git/push', requireAuth, async (req, res) => {
 post('/api/cluster/presets/save', requireAuth, (req, res) => {
   const session = getCtx(req);
   const { name, script, partition, gpus, gpuType, memoryGb, timeLimit } = req.body ?? {};
-  if (typeof name !== 'string' || !name.trim()) {
-    res.status(400).json({ error: 'Preset name is required' });
+  if (typeof name !== 'string' || !name.trim() || name.trim().length > 100) {
+    res.status(400).json({ error: 'Preset name (1 to 100 characters) is required' });
+    return;
+  }
+  if (session.state.presets.length >= 50) {
+    res.status(400).json({ error: 'Maximum of 50 presets reached.' });
+    return;
+  }
+  const cleanScript = typeof script === 'string' && script.trim() ? script.trim() : 'train.py';
+  try {
+    validateWorkspacePath(cleanScript);
+  } catch {
+    res.status(400).json({ error: 'Invalid preset script path.' });
     return;
   }
   const preset: JobPreset = {
     id: `preset-${Date.now()}`,
     name: name.trim(),
-    script: typeof script === 'string' && script.trim() ? script.trim() : 'train.py',
-    partition: typeof partition === 'string' && /^[\w.-]+$/.test(partition) ? partition : 'gpu-a100',
+    script: cleanScript,
+    partition: typeof partition === 'string' && /^[\w.-]{1,64}$/.test(partition) ? partition : 'gpu-a100',
     gpus: Math.max(1, Math.min(8, Number(gpus) || 1)),
-    gpuType: typeof gpuType === 'string' ? gpuType : 'A100-80GB',
+    gpuType: typeof gpuType === 'string' ? gpuType.slice(0, 64) : 'A100-80GB',
     memoryGb: Math.max(16, Math.min(512, Number(memoryGb) || 64)),
-    timeLimit: typeof timeLimit === 'string' ? timeLimit : '04:00:00',
+    timeLimit: typeof timeLimit === 'string' ? timeLimit.slice(0, 32) : '04:00:00',
   };
   session.state.presets.push(preset);
   if (session.mode === 'local') {
@@ -2502,7 +2676,7 @@ post('/api/cluster/jobs/submit', requireAuth, async (req, res) => {
         branch: String(snap.branch || session.state.currentBranch),
         hasUncommittedPatch: Boolean(snap.hasUncommittedPatch),
         patchSummary: snap.hasUncommittedPatch ? 'HEAD + uncommitted changes frozen' : 'Clean commit HEAD',
-        diffPreview: String(snap.diffPreview || ''),
+        diffPreview: redactJobText(String(snap.diffPreview || '')),
         createdAt: new Date().toISOString(),
         author: session.state.connection.user,
       };
@@ -2532,7 +2706,7 @@ post('/api/cluster/jobs/submit', requireAuth, async (req, res) => {
   const snapshotsDir = hubFile(rootDir, 'snapshots');
   const snapDir = hubFile(rootDir, 'snapshots/' + snapId);
   try {
-    if (!fs.statSync(resolveWorkspacePath(rootDir, cleanScript)).isFile()) throw new Error('Script is not a regular file');
+    if (!fs.lstatSync(resolveWorkspacePath(rootDir, cleanScript)).isFile()) throw new Error('Script is not a regular file');
   } catch {
     res.status(400).json({ error: 'Selected script does not exist in the workspace.' });
     return;
@@ -2557,10 +2731,12 @@ post('/api/cluster/jobs/submit', requireAuth, async (req, res) => {
     return;
   }
 
-  const headRes = await runExec('git', ['rev-parse', '--short', 'HEAD'], rootDir);
-  const diffRes = await runExec('git', ['diff', 'HEAD'], rootDir);
+  const [headRes, diffRes] = await Promise.all([
+    runExec('git', ['rev-parse', '--short', 'HEAD'], rootDir),
+    runExec('git', ['diff', '--quiet', 'HEAD'], rootDir),
+  ]);
   const commitHash = headRes.ok && headRes.stdout ? headRes.stdout : 'working';
-  const hasPatch = Boolean(diffRes.stdout);
+  const hasPatch = headRes.ok && !diffRes.ok;
 
   const snapshot: CodeSnapshot = {
     id: snapId,
@@ -2803,20 +2979,23 @@ post('/api/cluster/metrics/log', requireAuth, (req, res) => {
     res.status(400).json({ error: 'Valid runId (with an existing run) and numeric step are required' });
     return;
   }
-  const tLoss = typeof trainLoss === 'number' ? trainLoss : run.metrics.trainLoss;
-  const vLoss = typeof valLoss === 'number' ? valLoss : tLoss;
+  const tLoss = typeof trainLoss === 'number' && Number.isFinite(trainLoss) ? trainLoss : run.metrics.trainLoss;
+  const vLoss = typeof valLoss === 'number' && Number.isFinite(valLoss) ? valLoss : tLoss;
+  const cleanLr = typeof lr === 'number' && Number.isFinite(lr) ? lr : 0.0002;
+  const cleanTput = typeof throughput === 'number' && Number.isFinite(throughput) ? throughput : run.metrics.tokensPerSec;
   const pt: MetricPoint = {
     step,
     trainLoss: tLoss,
     valLoss: vLoss,
-    lr: typeof lr === 'number' ? lr : 0.0002,
-    throughput: typeof throughput === 'number' ? throughput : run.metrics.tokensPerSec,
+    lr: cleanLr,
+    throughput: cleanTput,
   };
   run.metrics.trainLoss = tLoss;
   run.metrics.valLoss = vLoss;
   run.metrics.perplexity = +Math.exp(vLoss).toFixed(2);
-  if (typeof throughput === 'number') run.metrics.tokensPerSec = throughput;
+  if (typeof throughput === 'number' && Number.isFinite(throughput)) run.metrics.tokensPerSec = throughput;
   run.series.push(pt);
+  if (run.series.length > 60) run.series.shift();
 
   if (session.mode === 'local') {
     const rootDir = session.state.connection.worktreePath;
@@ -2824,9 +3003,7 @@ post('/api/cluster/metrics/log', requireAuth, (req, res) => {
       res.status(400).json({ error: 'Invalid run ID.' });
       return;
     }
-    const file = hubFile(rootDir, 'metrics/' + run.id + '.jsonl');
-    fs.mkdirSync(path.dirname(file), { recursive: true });
-    fs.appendFileSync(file, JSON.stringify(pt) + '\n', 'utf8');
+    appendFileSafe(hubFile(rootDir, 'metrics/' + run.id + '.jsonl'), JSON.stringify(pt) + '\n');
   }
   broadcastState(session);
   res.json({ ok: true, state: session.state });
@@ -2897,13 +3074,13 @@ post('/api/cluster/reconnect', requireAuth, async (req, res) => {
   const session = getCtx(req);
   if (session.mode === 'ssh') {
     try {
-      const process = session.sshProcess;
-      if (process && session.state.connection.sshConnected && !session.connectionPending) {
+      const sshProc = session.sshProcess;
+      if (sshProc && session.state.connection.sshConnected && !session.connectionPending) {
         try {
           await callAgent(session, 'ping');
           await refreshSshState(session);
         } catch {
-          if (session.sshProcess === process) {
+          if (session.sshProcess === sshProc) {
             void closeSshProcesses(session)?.catch(() => {});
             session.state.connection.sshConnected = false;
           }
@@ -3013,7 +3190,7 @@ post('/api/cluster/presence', requireAuth, async (req, res) => {
   const session = getCtx(req);
   const { panel, target } = req.body ?? {};
   const validPanels: PanelId[] = ['code', 'jobs', 'results', 'team'];
-  if (!validPanels.includes(panel) || typeof target !== 'string') {
+  if (!validPanels.includes(panel) || typeof target !== 'string' || target.length > 256) {
     res.status(400).json({ error: 'Invalid presence payload' });
     return;
   }
@@ -3052,6 +3229,11 @@ async function startServer() {
   for (const [signal, status] of [['SIGINT', 130], ['SIGTERM', 143]] as const) {
     process.once(signal, async () => {
       httpServer.close();
+      for (const workspaceJobs of localJobsByWorkspace.values()) {
+        for (const record of workspaceJobs.values()) {
+          requestLocalJobCancellation(record);
+        }
+      }
       await Promise.allSettled(Array.from(sessions.values(), (session) => closeSshProcesses(session)));
       process.exit(status);
     });

@@ -7,13 +7,20 @@ export function isLocalRequest(host: string | undefined, origin: string | undefi
     (fetchSite === undefined || fetchSite === 'same-origin' || fetchSite === 'none');
 }
 
+export function isProtectedSecretSegment(segment: string): boolean {
+  const name = segment.toLowerCase();
+  return name === '.ssh' || name === '.aws' ||
+    (/^\.env(?:\.|$)/.test(name) && name !== '.env.example') ||
+    /\.(?:key|pem|p12|pfx)$/.test(name);
+}
+
 export function validateWorkspacePath(relativePath: string, internal = false): string[] {
   const parts = relativePath.split(/[\\/]/).filter((part) => part && part !== '.');
   if (path.posix.isAbsolute(relativePath) || path.win32.isAbsolute(relativePath) ||
       parts.some((part) => part === '..' || /[:\0]/.test(part) || (process.platform === 'win32' && /[. ]$/.test(part)))) {
     throw new Error('Invalid workspace path');
   }
-  if (!internal && parts.some((part) => ['.git', '.hub'].includes(part.toLowerCase()))) {
+  if (!internal && parts.some((part) => ['.git', '.hub'].includes(part.toLowerCase()) || isProtectedSecretSegment(part))) {
     throw new Error('Workspace metadata is private');
   }
   return parts;
