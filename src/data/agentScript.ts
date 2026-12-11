@@ -1,4 +1,4 @@
-export const CLUSTER_AGENT_PROTOCOL = 4;
+export const CLUSTER_AGENT_PROTOCOL = 5;
 
 export const CLUSTER_AGENT_PY = `#!/usr/bin/env python3
 """
@@ -138,6 +138,25 @@ def list_folder(rel_path="."):
     return entries
 
 
+def read_git_blob(spec: str):
+    rc, oid, _ = run_cmd(["git", "rev-parse", "--verify", "--quiet", spec])
+    if rc != 0 or not re.fullmatch(r"[0-9a-f]{40,64}", oid):
+        return 1, ""
+    rc, obj_type, _ = run_cmd(["git", "cat-file", "-t", oid])
+    if rc != 0 or obj_type != "blob":
+        return 1, ""
+    rc, size_out, _ = run_cmd(["git", "cat-file", "-s", oid])
+    if rc != 0:
+        return 1, ""
+    try:
+        if int(size_out.strip()) > INLINE_FILE_MAX_BYTES:
+            return 2, ""
+    except ValueError:
+        return 1, ""
+    rc, blob, _ = run_cmd(["git", "cat-file", "blob", oid], trim=False)
+    return rc, blob
+
+
 def read_file(rel_path: str):
     target = resolve_safe_path(rel_path)
     flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
@@ -150,15 +169,17 @@ def read_file(rel_path: str):
         if len(raw) > INLINE_FILE_MAX_BYTES:
             raise ValueError("Only regular files up to 2 MB can be opened in the editor")
     content = raw.decode("utf-8", errors="replace")
-    rc, head_content, _ = run_cmd(["git", "show", f"HEAD:{rel_path}"], trim=False)
-    rc_ours, ours, _ = run_cmd(["git", "show", f":2:{rel_path}"], trim=False)
-    rc_theirs, theirs, _ = run_cmd(["git", "show", f":3:{rel_path}"], trim=False) if rc_ours == 0 else (1, "", "")
+    rc, head_content = read_git_blob(f"HEAD:{rel_path}")
+    head_unavailable = rc == 2
+    rc_ours, ours = read_git_blob(f":2:{rel_path}")
+    rc_theirs, theirs = read_git_blob(f":3:{rel_path}") if rc_ours == 0 else (1, "")
     has_conflict = rc_ours == 0 and rc_theirs == 0
     rc_dir, git_dir, _ = run_cmd(["git", "rev-parse", "--absolute-git-dir"]) if has_conflict else (1, "", "")
     return {
         "path": rel_path,
         "content": ours if has_conflict else content,
-        "headContent": head_content if rc == 0 else content,
+        "headContent": "" if head_unavailable else (head_content if rc == 0 else content),
+        "headUnavailable": head_unavailable,
         "hasConflict": has_conflict,
         "rebaseConflict": (
             (Path(git_dir) / "rebase-merge").is_dir() or (Path(git_dir) / "rebase-apply" / "rebasing").is_file()
@@ -194,7 +215,15 @@ def write_file(rel_path: str, content: str, expected_mtime_ms=None, create_only=
             "error": "File changed on server since you opened it.",
             "serverMtimeMs": int(info.st_mtime * 1000),
         }
-        with target.open("rb") as updated:
+        flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+        try:
+            fd = os.open(target, flags)
+        except OSError:
+            return result
+        with os.fdopen(fd, "rb") as updated:
+            fd_info = os.fstat(updated.fileno())
+            if not stat.S_ISREG(fd_info.st_mode) or revision(fd_info, descriptor=True) != revision(info, descriptor=True):
+                return result
             data = updated.read(INLINE_FILE_MAX_BYTES + 1)
         if len(data) > INLINE_FILE_MAX_BYTES:
             result["error"] = "File changed and now exceeds 2 MB. Save your draft elsewhere and inspect the server version over SSH."
@@ -218,10 +247,31 @@ def write_file(rel_path: str, content: str, expected_mtime_ms=None, create_only=
     if not sync and ("\\n" in content or "\\r" in content) and original is not None:
         # The editor normalizes newlines. Keep the convention used on disk.
         flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+        detected_ending = None
         with os.fdopen(os.open(target, flags), "rb") as existing:
-            ending = re.search(br"\\r\\n|\\n|\\r", existing.read(4096))
-        if ending:
-            content = re.sub(r"\\r\\n|\\n|\\r", ending.group().decode("ascii"), content)
+            scanned = 0
+            carry_cr = False
+            while scanned < INLINE_FILE_MAX_BYTES:
+                chunk = existing.read(min(4096, INLINE_FILE_MAX_BYTES - scanned))
+                if not chunk:
+                    if carry_cr:
+                        detected_ending = "\\r"
+                    break
+                scanned += len(chunk)
+                if carry_cr:
+                    detected_ending = "\\r\\n" if chunk.startswith(b"\\n") else "\\r"
+                    break
+                if chunk.endswith(b"\\r") and b"\\n" not in chunk[:-1] and b"\\r" not in chunk[:-1]:
+                    carry_cr = True
+                    continue
+                match = re.search(br"\\r\\n|\\n|\\r", chunk)
+                if match:
+                    detected_ending = match.group().decode("ascii")
+                    break
+            if detected_ending is None and carry_cr:
+                detected_ending = "\\r"
+        if detected_ending:
+            content = re.sub(r"\\r\\n|\\n|\\r", detected_ending, content)
     def check_write():
         if expected_branch is not None and current_branch() != expected_branch:
             return {"branchChanged": True, "syncPaused": sync,
@@ -294,6 +344,8 @@ def git_overview():
             continue
         code = line[:2]
         p = line[3:]
+        if is_protected_git_path(p):
+            continue
         if "U" in code or code in {"AA", "DD"}:
             conflict_paths.append(p)
         else:
@@ -1450,9 +1502,9 @@ def handle_request(req):
         branch = str(params.get("branch") or "")
         if not re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9._/-]*", branch) or ".." in branch or branch.endswith("/") or branch.endswith(".lock"):
             return {"ok": False, "error": "Invalid branch name"}
-        args = ["git", "checkout"]
+        args = ["git", "switch"]
         if params.get("create"):
-            args.append("-b")
+            args.append("-c")
         args.append(branch)
         rc, _, _ = run_cmd(args)
         return {"ok": rc == 0}

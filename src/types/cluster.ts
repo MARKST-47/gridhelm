@@ -25,6 +25,7 @@ export interface WorkspaceFile {
   language: 'python' | 'yaml' | 'json' | 'markdown' | 'text';
   content: string;
   headContent: string;
+  headUnavailable?: boolean;
   lastModified: string;
   modifiedBy: string;
   modifiedAtMs: number;

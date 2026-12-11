@@ -76,6 +76,39 @@ export async function getLocalFileHandle(
   }
 }
 
+export interface LocalEditorEdit {
+  key: string;
+  content: string;
+  mtimeMs: number;
+}
+
+const normalizeNewlines = (text: string) => text.replace(/\r\n?/g, '\n');
+
+export function computeDiffRows(headContent: string, draft: string) {
+  const oldLines = normalizeNewlines(headContent).split('\n');
+  const newLines = normalizeNewlines(draft).split('\n');
+  return Array.from({ length: Math.max(oldLines.length, newLines.length) }, (_, index) => {
+    const oldText = oldLines[index] ?? '';
+    const newText = newLines[index] ?? '';
+    return { lineNo: index + 1, oldText, newText, changed: oldText !== newText };
+  });
+}
+
+export function nextLocalEditorEdit(
+  current: LocalEditorEdit | null,
+  key: string,
+  content: string,
+  serverContent: string,
+  baseMtimeMs: number,
+): LocalEditorEdit | null {
+  if (normalizeNewlines(content) === normalizeNewlines(serverContent)) return null;
+  return {
+    key,
+    content,
+    mtimeMs: current?.key === key ? current.mtimeMs : baseMtimeMs,
+  };
+}
+
 export function CodePanel({
   state,
   drafts,
@@ -105,9 +138,10 @@ export function CodePanel({
   const incomingLabel = rebase ? 'My Commit' : rebase === false ? 'Incoming Change' : 'Right Version';
   const draftKey = JSON.stringify([state.currentBranch, activeFile?.path]);
   const edit = drafts.get(draftKey);
-  const committedDraft = edit?.content ?? activeFile?.content ?? '';
-  const [localEdit, setLocalEdit] = useState<{ key: string; content: string } | null>(null);
-  const draft = localEdit?.key === draftKey ? localEdit.content : committedDraft;
+  const committedDraft = edit?.content ?? normalizeNewlines(activeFile?.content ?? '');
+  const [localEdit, setLocalEdit] = useState<LocalEditorEdit | null>(null);
+  const activeLocalEdit = localEdit?.key === draftKey ? localEdit : null;
+  const draft = activeLocalEdit ? activeLocalEdit.content : committedDraft;
   const draftSyncTimerRef = useRef<number | null>(null);
   const pendingDraftRef = useRef<{ key: string; content: string; baseContent: string; branch: string; mtimeMs: number } | null>(null);
   const [conflict, setConflict] = useState<{ key: string; content: string } | null>(null);
@@ -116,7 +150,7 @@ export function CodePanel({
   const commitDraftToParent = (key: string, content: string, baseContent: string, branch: string, mtimeMs: number) => {
     setDrafts((current) => {
       const next = new Map(current);
-      if (content === baseContent) next.delete(key);
+      if (normalizeNewlines(content) === normalizeNewlines(baseContent)) next.delete(key);
       else next.set(key, { branch, content, mtimeMs: current.get(key)?.mtimeMs ?? mtimeMs });
       return next;
     });
@@ -139,19 +173,6 @@ export function CodePanel({
     };
   }, []);
 
-  const setDraft = (content: string) => {
-    if (!activeFile) return;
-    setLocalEdit({ key: draftKey, content });
-    if (draftSyncTimerRef.current) window.clearTimeout(draftSyncTimerRef.current);
-    pendingDraftRef.current = {
-      key: draftKey,
-      content,
-      baseContent: activeFile.content,
-      branch: state.currentBranch,
-      mtimeMs: activeFile.modifiedAtMs,
-    };
-    draftSyncTimerRef.current = window.setTimeout(flushDraft, 150);
-  };
   const clearDraft = () => {
     if (draftSyncTimerRef.current) {
       window.clearTimeout(draftSyncTimerRef.current);
@@ -165,6 +186,26 @@ export function CodePanel({
       next.delete(draftKey);
       return next;
     });
+  };
+
+  const setDraft = (content: string) => {
+    if (!activeFile) return;
+    const baseMtimeMs = edit?.mtimeMs ?? activeLocalEdit?.mtimeMs ?? activeFile.modifiedAtMs;
+    const nextEdit = nextLocalEditorEdit(activeLocalEdit, draftKey, content, activeFile.content, baseMtimeMs);
+    if (!nextEdit) {
+      clearDraft();
+      return;
+    }
+    setLocalEdit(nextEdit);
+    if (draftSyncTimerRef.current) window.clearTimeout(draftSyncTimerRef.current);
+    pendingDraftRef.current = {
+      key: draftKey,
+      content: nextEdit.content,
+      baseContent: activeFile.content,
+      branch: state.currentBranch,
+      mtimeMs: nextEdit.mtimeMs,
+    };
+    draftSyncTimerRef.current = window.setTimeout(flushDraft, 150);
   };
   const [viewMode, setViewMode] = useState<CodeViewMode>(
     activeFile?.hasConflict ? 'merge' : 'editor'
@@ -291,8 +332,12 @@ export function CodePanel({
     }
   };
 
-  const isDirtyEditor = Boolean(activeFile && draft !== activeFile.content);
-  const hasUncommittedChanges = activeFile ? activeFile.content !== activeFile.headContent : false;
+  const isDirtyEditor = Boolean(activeFile && normalizeNewlines(draft) !== normalizeNewlines(activeFile.content));
+  const hasUncommittedChanges = activeFile
+    ? (activeFile.headUnavailable
+      ? dirtyPaths.has(activeFile.path)
+      : normalizeNewlines(activeFile.content) !== normalizeNewlines(activeFile.headContent))
+    : false;
   const dirtyFilesCount = state.dirtyPaths.length;
   const selectedCommitPaths = useMemo(() => commitSelection?.scope === commitScope
     ? commitSelection.paths.filter((path) => dirtyPaths.has(path)) : [], [commitSelection, commitScope, dirtyPaths]);
@@ -377,23 +422,19 @@ export function CodePanel({
     : null;
 
   const headContent = activeFile?.headContent;
+  const headUnavailable = Boolean(activeFile?.headUnavailable);
   const diffRows = useMemo(() => {
-    if (viewMode !== 'diff' || headContent === undefined) return [];
-    const oldLines = headContent.split('\n');
-    const newLines = draft.split('\n');
-    return Array.from({ length: Math.max(oldLines.length, newLines.length) }, (_, index) => {
-      const oldText = oldLines[index] ?? '';
-      const newText = newLines[index] ?? '';
-      return { lineNo: index + 1, oldText, newText, changed: oldText !== newText };
-    });
-  }, [viewMode, headContent, draft]);
+    if (viewMode !== 'diff' || headContent === undefined || headUnavailable) return [];
+    return computeDiffRows(headContent, draft);
+  }, [viewMode, headContent, headUnavailable, draft]);
 
   const handleSave = async (force = false) => {
     if (!activeFile || !isDirtyEditor || saving || unsupportedConflict) return;
     flushDraft();
     setSaving(true);
     try {
-      const res = await onSaveFile(activeFile.path, draft, edit?.mtimeMs ?? activeFile.modifiedAtMs, { force, expectedBranch: state.currentBranch });
+      const expectedMtimeMs = edit?.mtimeMs ?? activeLocalEdit?.mtimeMs ?? activeFile.modifiedAtMs;
+      const res = await onSaveFile(activeFile.path, draft, expectedMtimeMs, { force, expectedBranch: state.currentBranch });
       if (res.conflict && res.serverContent !== undefined) {
         setConflict({ key: draftKey, content: res.serverContent });
       } else if (res.savedMtimeMs !== undefined) {
@@ -888,10 +929,14 @@ export function CodePanel({
                       HEAD ({state.commits[0]?.shortHash || 'HEAD'})
                     </div>
                     <div className="px-4 py-2">
-                      Working Tree ({hasUncommittedChanges || isDirtyEditor ? 'Modified' : 'Clean'})
+                      Working Tree ({hasUncommittedChanges || isDirtyEditor ? 'Modified' : headUnavailable ? 'Diff Unavailable' : 'Clean'})
                     </div>
                   </div>
-                  {diffRows.map((row) => (
+                  {headUnavailable ? (
+                    <div className="p-6 text-center text-xs font-sans text-slate-500 dark:text-slate-400">
+                      HEAD revision exceeds 2 MB. Diff comparison is unavailable in the browser.
+                    </div>
+                  ) : diffRows.map((row) => (
                     <div
                       key={row.lineNo}
                       className={`grid grid-cols-2 border-b border-slate-900/[0.03] dark:border-white/[0.03] ${
