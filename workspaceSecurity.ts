@@ -42,7 +42,7 @@ export function resolveWorkspacePath(root: string, relativePath: string, interna
       if (path.isAbsolute(relative) || relative === '..' || relative.startsWith('..' + path.sep)) {
         throw new Error('Path must remain inside the workspace');
       }
-      if (!internal && ['.git', '.hub'].includes(path.basename(target).toLowerCase())) {
+      if (!internal && relative.split(path.sep).some((segment) => ['.git', '.hub'].includes(segment.toLowerCase()) || isProtectedSecretSegment(segment))) {
         throw new Error('Workspace metadata is private');
       }
     }

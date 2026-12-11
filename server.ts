@@ -101,10 +101,9 @@ const BLOCKED_LOCAL_PREFIXES = new Set([
   '/sys',
   '/usr',
   '/var/run',
-  '/System',
-  '/Library',
-  '/Applications',
-  '/private/var',
+  ...(process.platform === 'darwin'
+    ? ['/System', '/Library', '/Applications', '/private/var']
+    : []),
   ...(process.platform === 'win32'
     ? [process.env.SystemRoot || 'C:\\Windows', 'C:\\Program Files', 'C:\\Program Files (x86)', 'C:\\ProgramData']
     : []),
@@ -265,7 +264,7 @@ function isAllowedLocalRoot(absPath: string): boolean {
   if (normalized === path.parse(normalized).root) return false;
   const cmp = normalizeFsPath(normalized);
   for (const blocked of BLOCKED_LOCAL_PREFIXES) {
-    if (cmp === blocked || cmp.startsWith(blocked + path.sep)) {
+    if (cmp === blocked || cmp.startsWith(blocked + path.sep) || blocked.startsWith(cmp + path.sep)) {
       return false;
     }
   }
@@ -815,6 +814,27 @@ function listLocalFolder(rootDir: string, relDir = '.'): FolderEntry[] {
   return entries;
 }
 
+async function readLocalGitBlob(rootDir: string, spec: string): Promise<{ status: 'ok' | 'missing' | 'oversized'; stdout: string }> {
+  const oidRes = await runExec('git', ['rev-parse', '--verify', '--quiet', spec], rootDir);
+  if (!oidRes.ok || !/^[0-9a-f]{40,64}$/.test(oidRes.stdout)) return { status: 'missing', stdout: '' };
+  const oid = oidRes.stdout;
+  const typeRes = await runExec('git', ['cat-file', '-t', oid], rootDir);
+  if (!typeRes.ok || typeRes.stdout !== 'blob') return { status: 'missing', stdout: '' };
+  const sizeRes = await runExec('git', ['cat-file', '-s', oid], rootDir);
+  if (!sizeRes.ok) return { status: 'missing', stdout: '' };
+  const size = Number(sizeRes.stdout);
+  if (!Number.isFinite(size)) return { status: 'missing', stdout: '' };
+  if (size > MAX_EDITOR_BYTES) return { status: 'oversized', stdout: '' };
+  try {
+    const { stdout } = await execFileAsync('git', ['cat-file', 'blob', oid], {
+      cwd: rootDir, timeout: 12000, maxBuffer: MAX_EDITOR_BYTES + 1,
+    });
+    return { status: 'ok', stdout };
+  } catch {
+    return { status: 'missing', stdout: '' };
+  }
+}
+
 async function readLocalWorkspaceFile(
   rootDir: string,
   relPath: string,
@@ -828,19 +848,21 @@ async function readLocalWorkspaceFile(
   if (content === undefined) throw new Error('Only regular files up to 2 MB can be opened in the editor');
   const mayConflict = knownConflictPaths === undefined || knownConflictPaths.includes(relPath);
   const [headRes, oursRes] = await Promise.all([
-    runExec('git', ['show', 'HEAD:' + relPath], rootDir, false),
-    mayConflict ? runExec('git', ['show', ':2:' + relPath], rootDir, false) : Promise.resolve({ ok: false, stdout: '', stderr: '' }),
+    readLocalGitBlob(rootDir, 'HEAD:' + relPath),
+    mayConflict ? readLocalGitBlob(rootDir, ':2:' + relPath) : Promise.resolve({ status: 'missing' as const, stdout: '' }),
   ]);
-  const theirsRes = oursRes.ok ? await runExec('git', ['show', ':3:' + relPath], rootDir, false) : { ok: false, stdout: '', stderr: '' };
-  const hasConflict = oursRes.ok && theirsRes.ok;
+  const theirsRes = oursRes.status === 'ok' ? await readLocalGitBlob(rootDir, ':3:' + relPath) : { status: 'missing' as const, stdout: '' };
+  const hasConflict = oursRes.status === 'ok' && theirsRes.status === 'ok';
   const gitDir = hasConflict ? await runExec('git', ['rev-parse', '--absolute-git-dir'], rootDir) : null;
+  const headUnavailable = headRes.status === 'oversized';
 
   return {
     path: relPath,
     name: path.basename(relPath),
     language: detectLanguage(relPath),
     content: hasConflict ? oursRes.stdout : content,
-    headContent: headRes.ok ? headRes.stdout : content,
+    headContent: headUnavailable ? '' : (headRes.status === 'ok' ? headRes.stdout : content),
+    headUnavailable: headUnavailable || undefined,
     lastModified: nowTimeLabel(stat.mtimeMs),
     modifiedBy: user,
     modifiedAtMs: Math.round(stat.mtimeMs),
@@ -1043,7 +1065,15 @@ async function refreshSshState(session: SessionContext) {
   ]);
 
   if (session.currentDir === directory && Array.isArray(lsRes.entries)) {
-    session.state.entries = lsRes.entries as FolderEntry[];
+    session.state.entries = (lsRes.entries as FolderEntry[]).filter((entry) => {
+      if (typeof entry?.path !== 'string') return false;
+      try {
+        validateWorkspacePath(entry.path);
+        return true;
+      } catch {
+        return false;
+      }
+    });
     if (!session.selectedFilePath) {
       const first = session.state.entries.find((e) => !e.isDir);
       if (first) session.selectedFilePath = first.path;
@@ -1052,8 +1082,14 @@ async function refreshSshState(session: SessionContext) {
 
   if (typeof gitRes.currentBranch === 'string') session.state.currentBranch = gitRes.currentBranch;
   if (Array.isArray(gitRes.branches)) session.state.branches = gitRes.branches as string[];
-  if (Array.isArray(gitRes.dirtyPaths)) session.state.dirtyPaths = gitRes.dirtyPaths as string[];
-  if (Array.isArray(gitRes.conflictPaths)) session.state.conflictPaths = gitRes.conflictPaths as string[];
+  if (Array.isArray(gitRes.dirtyPaths)) {
+    session.state.dirtyPaths = (gitRes.dirtyPaths as unknown[])
+      .filter((entry): entry is string => typeof entry === 'string' && !isProtectedGitPath(entry));
+  }
+  if (Array.isArray(gitRes.conflictPaths)) {
+    session.state.conflictPaths = (gitRes.conflictPaths as unknown[])
+      .filter((entry): entry is string => typeof entry === 'string' && !isProtectedGitPath(entry));
+  }
   if (Array.isArray(gitRes.commits)) session.state.commits = gitRes.commits as GitCommit[];
 
   session.state.connection.lastSyncMs = Math.max(1, Date.now() - started);
@@ -1072,14 +1108,17 @@ async function refreshSshSelectedFile(session: SessionContext) {
   const filename = session.selectedFilePath;
   const selection = session.fileSelectionVersion;
   if (!filename) return;
+  validateWorkspacePath(filename);
   const f = await callAgent(session, 'read_file', { path: filename });
   if (session.selectedFilePath !== filename || session.fileSelectionVersion !== selection) return;
+  const headUnavailable = Boolean(f.headUnavailable);
   session.state.activeFile = {
     path: filename,
     name: path.posix.basename(filename),
     language: detectLanguage(filename),
     content: String(f.content || ''),
-    headContent: String(f.headContent ?? f.content ?? ''),
+    headContent: headUnavailable ? '' : String(f.headContent ?? f.content ?? ''),
+    headUnavailable: headUnavailable || undefined,
     lastModified: new Date(Number(f.mtimeMs) || Date.now()).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }),
     modifiedBy: session.state.connection.user,
     modifiedAtMs: Number(f.mtimeMs) || Date.now(),
@@ -2500,7 +2539,7 @@ post('/api/cluster/git/branch', requireAuth, async (req, res) => {
       await refreshSshState(session);
     } else {
       const rootDir = session.state.connection.worktreePath;
-      const args = create ? ['checkout', '-b', cleanBranch] : ['checkout', cleanBranch];
+      const args = create ? ['switch', '-c', cleanBranch] : ['switch', cleanBranch];
       const r = await runLocalBranchChange(rootDir, args);
       if (!r.ok) {
         res.status(400).json({ error: r.stderr || r.stdout || 'Branch switch failed' });
