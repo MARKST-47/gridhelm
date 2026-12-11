@@ -16,7 +16,8 @@ const origin = 'http://127.0.0.1:3000';
 let launchKey = '';
 
 async function startServer(t: TestContext, options: { restrictPath?: boolean; controlledClock?: boolean; pathPrefix?: string; preload?: string; extraEnv?: Record<string, string> } = {}) {
-  const parent = await fs.mkdtemp(path.join(os.tmpdir(), 'gridhelm-local-run-test-'));
+  const tempBase = process.platform === 'darwin' ? '/tmp' : os.tmpdir();
+  const parent = await fs.mkdtemp(path.join(tempBase, 'gridhelm-local-run-test-'));
   const workspace = path.join(parent, 'workspace');
   const agentPath = path.join(parent, 'cluster_agent.py');
   const emptyPath = path.join(parent, 'empty-path');

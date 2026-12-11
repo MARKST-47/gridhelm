@@ -3,7 +3,7 @@ import test from 'node:test';
 import { createElement } from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { draftWorkspaceKey, readActionResponse } from '../src/App';
-import { CodePanel, getLocalFileHandle, readSyncText } from '../src/components/CodePanel';
+import { CodePanel, computeDiffRows, getLocalFileHandle, nextLocalEditorEdit, readSyncText } from '../src/components/CodePanel';
 import { AgentModal } from '../src/components/AgentModal';
 import { JobsPanel } from '../src/components/JobsPanel';
 import { ResultsPanel } from '../src/components/ResultsPanel';
@@ -257,4 +257,36 @@ test('a conflict with one side missing directs the editor user to Git', () => {
   assert.match(markup, /<code>git status<\/code>/);
   assert.match(markup, /<textarea[^>]*readonly/i);
   assert.match(markup, /aria-hidden="true"[^>]*whitespace-pre[^>]*>1\n2\n3<\/div>/);
+});
+
+test('undoing an editor change clears local draft (including CRLF files) so external updates are not overwritten', () => {
+  const key = JSON.stringify(['main', 'train.py']);
+  const originalCrlf = 'print("v1")\r\nprint("line2")\r\n';
+  const originalLf = 'print("v1")\nprint("line2")\n';
+  const originalMtime = 1000;
+
+  // User edits file (textarea emits LF)
+  const edited = nextLocalEditorEdit(null, key, 'print("v1-edit")\nprint("line2")\n', originalCrlf, originalMtime);
+  assert.deepEqual(edited, { key, content: 'print("v1-edit")\nprint("line2")\n', mtimeMs: originalMtime });
+
+  // User undoes edit back to original LF while server file is CRLF -> local edit must be cleared
+  const undone = nextLocalEditorEdit(edited, key, originalLf, originalCrlf, originalMtime);
+  assert.equal(undone, null);
+
+  // Teammate updates file on disk (new content + new mtimeMs)
+  const externalContent = 'print("teammate-v2")\r\n';
+  const externalMtime = 2000;
+  const displayed = undone !== null ? (undone as { content: string }).content : externalContent;
+  assert.equal(displayed, externalContent);
+
+  // If user instead keeps editing after an external refresh, mtimeMs stays pinned to originalMtime
+  // so Save triggers a 409 conflict instead of silently overwriting teammate-v2
+  const continued = nextLocalEditorEdit(edited, key, 'print("v1-edit-2")\n', externalContent, externalMtime);
+  assert.deepEqual(continued, { key, content: 'print("v1-edit-2")\n', mtimeMs: originalMtime });
+
+  // Diff comparison normalizes CRLF HEAD against LF textarea drafts
+  const cleanRows = computeDiffRows(originalCrlf, originalLf);
+  assert.equal(cleanRows.filter((row) => row.changed).length, 0);
+  const editedRows = computeDiffRows(originalCrlf, 'print("v1-edit")\nprint("line2")\n');
+  assert.deepEqual(editedRows.filter((row) => row.changed).map((row) => row.lineNo), [1]);
 });
