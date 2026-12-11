@@ -1,5 +1,4 @@
 import { useEffect, useState } from 'react';
-import { motion } from 'motion/react';
 import { BookmarkPlus, Play, ShieldCheck, X } from 'lucide-react';
 import type { JobPreset, SlurmJob } from '../types/cluster';
 import { makeSlurmScript, parseJobRequest } from '../../slurm';
@@ -47,6 +46,14 @@ export function SubmitJobModal({
   const [scriptEditedManually, setScriptEditedManually] = useState(false);
   const [submitting, setSubmitting] = useState(false);
   const [savingPreset, setSavingPreset] = useState(false);
+
+  useEffect(() => {
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') onClose();
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [onClose]);
 
   useEffect(() => {
     if (localRun || scriptEditedManually) return;
@@ -104,23 +111,17 @@ export function SubmitJobModal({
   };
 
   return (
-        <div className="fixed inset-0 z-50 flex items-center justify-center p-4">
-          <motion.div
-            initial={{ opacity: 0 }}
-            animate={{ opacity: 1 }}
-            transition={{ duration: 0.16 }}
+        <div className="fixed inset-0 z-50 flex items-center justify-center p-4" role="dialog" aria-modal="true" aria-label={localRun ? 'Run Local Python Job' : 'Submit Slurm Job'}>
+          <div
             onClick={onClose}
-            className="fixed inset-0 bg-slate-950/45 backdrop-blur-sm"
+            className="fixed inset-0 bg-slate-950/45 backdrop-blur-sm animate-fade-in"
           />
-          <motion.div
-            initial={{ opacity: 0, scale: 0.97, y: 8 }}
-            animate={{ opacity: 1, scale: 1, y: 0 }}
-            transition={{ duration: 0.2, ease: [0.16, 1, 0.3, 1] }}
-            className="relative z-10 w-full max-w-2xl glass-surface rounded-2xl overflow-hidden"
+          <div
+            className="relative z-10 w-full max-w-2xl glass-surface rounded-2xl overflow-hidden animate-modal-in"
           >
             <div className="flex items-center justify-between px-6 py-4 border-b border-slate-900/[0.08] dark:border-white/[0.08]">
               <div>
-                <h2 className="font-display text-base font-semibold text-slate-950 dark:text-white">
+                <h2 className="text-base font-semibold text-slate-950 dark:text-white">
                   {localRun ? 'Run Local Python Job' : 'Submit Slurm Job'}
                 </h2>
                 <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
@@ -298,7 +299,7 @@ export function SubmitJobModal({
                 </div>
               </div>
             </form>
-          </motion.div>
+          </div>
         </div>
   );
 }

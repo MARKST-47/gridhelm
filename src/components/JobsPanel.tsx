@@ -18,11 +18,11 @@ import type { ClusterState, JobState, SlurmJob } from '../types/cluster';
 
 interface JobsPanelProps {
   state: ClusterState;
-  authToken: string;
   selectedJobId: string;
   onSelectJob: (id: string) => void;
   onCancelJob: (job: SlurmJob) => Promise<void>;
   onResubmitJob: (job: SlurmJob) => Promise<void>;
+  onDiagnose?: (jobId: string, question: string, signal: AbortSignal) => Promise<{ category?: string; analysis?: string; error?: string }>;
   onCloneJob: (job: SlurmJob) => void;
   onJumpToSnapshot: (snapshotId: string) => void;
   onCopyShareLink: (url: string) => void;
@@ -127,11 +127,11 @@ function extractProgressFromLogs(job: SlurmJob) {
 
 export function JobsPanel({
   state,
-  authToken,
   selectedJobId,
   onSelectJob,
   onCancelJob,
   onResubmitJob,
+  onDiagnose,
   onCloneJob,
   onJumpToSnapshot,
   onCopyShareLink,
@@ -149,7 +149,8 @@ export function JobsPanel({
     category: string;
     analysis: string;
   } | null>(null);
-  const [diagnosisError, setDiagnosisError] = useState<string | null>(null);
+  const [diagnosisError, setDiagnosisError] = useState<{ jobId: string; message: string } | null>(null);
+  const diagnoseAbortRef = useRef<AbortController | null>(null);
 
   const logEndRef = useRef<HTMLDivElement | null>(null);
   const windowsWorkspace = state.connection.windowsWorkspace;
@@ -193,10 +194,15 @@ export function JobsPanel({
     state.jobs.some((job) => job.id.startsWith(selectedJob.id + '_'))
   );
 
-  const detectedProgress = useMemo(
-    () => (selectedJob ? extractProgressFromLogs(selectedJob) : null),
-    [selectedJob]
-  );
+  const progressByJobId = useMemo(() => {
+    const map = new Map<string, ReturnType<typeof extractProgressFromLogs>>();
+    for (const job of state.jobs) {
+      map.set(job.id, extractProgressFromLogs(job));
+    }
+    return map;
+  }, [state.jobs]);
+
+  const detectedProgress = selectedJob ? (progressByJobId.get(selectedJob.id) ?? null) : null;
 
   const runningCount = state.jobs.filter((j) => j.state === 'RUNNING').length;
   const queuedCount = state.jobs.filter((j) => j.state === 'PENDING').length;
@@ -215,37 +221,35 @@ export function JobsPanel({
     }
   }, [selectedJob?.id, selectedJob?.logs.length, selectedJob?.logs.at(-1), inspectorTab, logSearch]);
 
-  const runFailureHelper = async (customQuery?: string) => {
-    if (!selectedJob) return;
+  useEffect(() => {
+    return () => {
+      diagnoseAbortRef.current?.abort();
+    };
+  }, []);
+
+  const runFailureHelper = async () => {
+    if (!selectedJob || !onDiagnose) return;
+    diagnoseAbortRef.current?.abort();
+    const controller = new AbortController();
+    diagnoseAbortRef.current = controller;
+    const jobId = selectedJob.id;
     setDiagnosing(true);
     setDiagnosisError(null);
     setInspectorTab('diagnose');
     try {
-      const res = await fetch('/api/diagnose', {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          Authorization: `Bearer ${authToken}`,
-        },
-        body: JSON.stringify({
-          jobId: selectedJob.id,
-          question: customQuery || question || undefined,
-        }),
-      });
-      const data = await res.json();
-      if (!res.ok) {
-        setDiagnosisError(data.error || 'Failure analysis failed.');
+      const data = await onDiagnose(jobId, question, controller.signal);
+      if (controller.signal.aborted) return;
+      if (data.error || !data.category || !data.analysis) {
+        setDiagnosisError({ jobId, message: data.error || 'Failure analysis failed.' });
         return;
       }
-      setDiagnosisResult({
-        jobId: selectedJob.id,
-        category: data.category,
-        analysis: data.analysis,
-      });
+      setDiagnosisResult({ jobId, category: data.category, analysis: data.analysis });
     } catch {
-      setDiagnosisError('Unable to reach server failure helper.');
+      if (!controller.signal.aborted) {
+        setDiagnosisError({ jobId, message: 'Unable to reach server failure helper.' });
+      }
     } finally {
-      setDiagnosing(false);
+      if (!controller.signal.aborted) setDiagnosing(false);
     }
   };
 
@@ -441,8 +445,12 @@ export function JobsPanel({
                 <tbody className="divide-y divide-slate-900/[0.05] dark:divide-white/[0.05] text-xs">
                   {queueRows.map(({ job, key, expanded, summary }) => {
                     const selected = selectedJob?.id === job.id;
-                    const rowProgress = extractProgressFromLogs(job);
+                    const rowProgress = progressByJobId.get(job.id) ?? null;
                     const collapsed = Boolean(summary && !expanded);
+                    const stateCounts = collapsed && summary ? Array.from(summary.reduce((acc, entry) => {
+                      acc.set(entry.state, (acc.get(entry.state) ?? 0) + 1);
+                      return acc;
+                    }, new Map<JobState, number>()).entries()) : null;
                     const actionable = !collapsed && (!isCluster || /^\d+(?:_\d+)?$/.test(job.id));
                     const canRetry = job.user === state.connection.user &&
                       (job.retryable ?? (job.runnerType === 'local-process' && job.snapshotId.startsWith('snap-')));
@@ -482,8 +490,8 @@ export function JobsPanel({
                           </div>
                         </td>
                         <td className="py-2.5 px-3 whitespace-nowrap">
-                          {collapsed && summary ? Array.from(new Set(summary.map((entry) => entry.state))).map((status) => (
-                            <div key={status}><JobStateLabel state={status} /> · {summary.filter((entry) => entry.state === status).length}</div>
+                          {stateCounts ? stateCounts.map(([status, count]) => (
+                            <div key={status}><JobStateLabel state={status} /> · {count}</div>
                           )) : <JobStateLabel state={job.state} />}
                           {!collapsed && rowProgress && (
                             <div className="text-[11px] text-slate-500 dark:text-slate-400 font-mono tabular-nums mt-0.5">
@@ -622,7 +630,7 @@ export function JobsPanel({
 
                   <button
                     type="button"
-                    onClick={() => onCopyShareLink(`?panel=jobs&job=${selectedJob.id}`)}
+                    onClick={() => onCopyShareLink(`?panel=jobs&job=${encodeURIComponent(selectedJob.id)}`)}
                     className="glass-btn px-2.5 py-1.5 text-xs cursor-pointer"
                   >
                     <Copy className="w-3.5 h-3.5" />
@@ -759,9 +767,9 @@ export function JobsPanel({
                     </button>
                   </div>
 
-                  {diagnosisError && (
+                  {diagnosisError && diagnosisError.jobId === selectedJob.id && (
                     <div className="rounded-xl p-3.5 bg-red-500/[0.08] border border-red-500/20 text-xs text-red-800 dark:text-red-200">
-                      {diagnosisError}
+                      {diagnosisError.message}
                     </div>
                   )}
 

@@ -46,7 +46,7 @@ export function TopBar({
       </div>
 
       {/* Zone 2: 4 single-line text nav links */}
-      <nav className="flex items-center gap-5 sm:gap-7 overflow-x-auto no-scrollbar">
+      <nav className="flex items-center gap-5 sm:gap-7 overflow-x-auto">
         {NAV_ITEMS.map((item) => {
           const active = activePanel === item.id;
           return (

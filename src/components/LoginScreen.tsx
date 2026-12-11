@@ -1,5 +1,4 @@
 import { useEffect, useState } from 'react';
-import { motion } from 'motion/react';
 import { ArrowRight, ChevronDown, ChevronUp, Download, FolderGit2, Moon, Server, Sun } from 'lucide-react';
 import type { ClusterConnectionMode, ClusterState } from '../types/cluster';
 
@@ -17,9 +16,13 @@ export function LoginScreen({ theme, onToggleTheme, onAuthenticated }: LoginScre
     try { return sessionStorage.getItem('gridhelm-launch-key') || ''; } catch { return ''; }
   });
   useEffect(() => {
-    if (!launchKey || !window.location.hash.startsWith('#key=')) return;
+    if (!launchKey || !window.location.hash) return;
+    const params = new URLSearchParams(window.location.hash.slice(1));
+    if (!params.has('key')) return;
     try { sessionStorage.setItem('gridhelm-launch-key', launchKey); } catch {}
-    window.history.replaceState(null, '', window.location.pathname + window.location.search);
+    params.delete('key');
+    const remaining = params.toString();
+    window.history.replaceState(null, '', window.location.pathname + window.location.search + (remaining ? '#' + remaining : ''));
   }, [launchKey]);
   const [mode, setMode] = useState<ClusterConnectionMode>('ssh');
   const [sshTarget, setSshTarget] = useState('');
@@ -86,11 +89,12 @@ export function LoginScreen({ theme, onToggleTheme, onAuthenticated }: LoginScre
         headers: { 'Content-Type': 'application/json', 'X-GridHelm-Launch-Key': launchKey },
         body: JSON.stringify(payload),
       });
-      const data = await res.json();
-      if (!res.ok || !data.token || !data.state) {
-        setError(data.error || 'Unable to connect to workspace.');
+      const data = await res.json().catch(() => null);
+      if (!res.ok || !data || !data.token || !data.state) {
+        setError(data?.error || 'Unable to connect to workspace.');
         return;
       }
+      try { sessionStorage.removeItem('gridhelm-launch-key'); } catch {}
       onAuthenticated(data.token, data.state);
     } catch {
       setError('Unable to reach GridHelm backend.');
@@ -117,11 +121,8 @@ export function LoginScreen({ theme, onToggleTheme, onAuthenticated }: LoginScre
       </header>
 
       <main className="flex-1 flex items-center justify-center p-4 sm:p-6">
-        <motion.div
-          initial={{ opacity: 0, y: 10 }}
-          animate={{ opacity: 1, y: 0 }}
-          transition={{ duration: 0.18, ease: [0.16, 1, 0.3, 1] }}
-          className="w-full max-w-md glass-surface rounded-2xl overflow-hidden"
+        <div
+          className="w-full max-w-md glass-surface rounded-2xl overflow-hidden animate-modal-in"
         >
           <div className="px-6 pt-6 pb-4 border-b border-slate-900/[0.07] dark:border-white/[0.07]">
             <h1 className="font-display text-lg font-bold tracking-tight text-slate-950 dark:text-white">
@@ -302,7 +303,7 @@ export function LoginScreen({ theme, onToggleTheme, onAuthenticated }: LoginScre
               <ArrowRight className="w-4 h-4" />
             </button>
           </form>
-        </motion.div>
+        </div>
       </main>
     </div>
   );

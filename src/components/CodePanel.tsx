@@ -105,25 +105,67 @@ export function CodePanel({
   const incomingLabel = rebase ? 'My Commit' : rebase === false ? 'Incoming Change' : 'Right Version';
   const draftKey = JSON.stringify([state.currentBranch, activeFile?.path]);
   const edit = drafts.get(draftKey);
-  const draft = edit?.content ?? activeFile?.content ?? '';
+  const committedDraft = edit?.content ?? activeFile?.content ?? '';
+  const [localEdit, setLocalEdit] = useState<{ key: string; content: string } | null>(null);
+  const draft = localEdit?.key === draftKey ? localEdit.content : committedDraft;
+  const draftSyncTimerRef = useRef<number | null>(null);
+  const pendingDraftRef = useRef<{ key: string; content: string; baseContent: string; branch: string; mtimeMs: number } | null>(null);
   const [conflict, setConflict] = useState<{ key: string; content: string } | null>(null);
   const saveConflict = conflict?.key === draftKey ? conflict.content : null;
 
-  const setDraft = (content: string) => {
-    if (!activeFile) return;
+  const commitDraftToParent = (key: string, content: string, baseContent: string, branch: string, mtimeMs: number) => {
     setDrafts((current) => {
       const next = new Map(current);
-      if (content === activeFile.content) next.delete(draftKey);
-      else next.set(draftKey, { branch: state.currentBranch, content, mtimeMs: current.get(draftKey)?.mtimeMs ?? activeFile.modifiedAtMs });
+      if (content === baseContent) next.delete(key);
+      else next.set(key, { branch, content, mtimeMs: current.get(key)?.mtimeMs ?? mtimeMs });
       return next;
     });
   };
-  const clearDraft = () => setDrafts((current) => {
-    if (current.get(draftKey) !== edit) return current;
-    const next = new Map(current);
-    next.delete(draftKey);
-    return next;
-  });
+
+  const flushDraft = () => {
+    const pending = pendingDraftRef.current;
+    if (!pending) return;
+    if (draftSyncTimerRef.current) {
+      window.clearTimeout(draftSyncTimerRef.current);
+      draftSyncTimerRef.current = null;
+    }
+    pendingDraftRef.current = null;
+    commitDraftToParent(pending.key, pending.content, pending.baseContent, pending.branch, pending.mtimeMs);
+  };
+
+  useEffect(() => {
+    return () => {
+      if (draftSyncTimerRef.current) window.clearTimeout(draftSyncTimerRef.current);
+    };
+  }, []);
+
+  const setDraft = (content: string) => {
+    if (!activeFile) return;
+    setLocalEdit({ key: draftKey, content });
+    if (draftSyncTimerRef.current) window.clearTimeout(draftSyncTimerRef.current);
+    pendingDraftRef.current = {
+      key: draftKey,
+      content,
+      baseContent: activeFile.content,
+      branch: state.currentBranch,
+      mtimeMs: activeFile.modifiedAtMs,
+    };
+    draftSyncTimerRef.current = window.setTimeout(flushDraft, 150);
+  };
+  const clearDraft = () => {
+    if (draftSyncTimerRef.current) {
+      window.clearTimeout(draftSyncTimerRef.current);
+      draftSyncTimerRef.current = null;
+    }
+    pendingDraftRef.current = null;
+    setLocalEdit((current) => (current?.key === draftKey ? null : current));
+    setDrafts((current) => {
+      if (!current.has(draftKey)) return current;
+      const next = new Map(current);
+      next.delete(draftKey);
+      return next;
+    });
+  };
   const [viewMode, setViewMode] = useState<CodeViewMode>(
     activeFile?.hasConflict ? 'merge' : 'editor'
   );
@@ -168,8 +210,8 @@ export function CodePanel({
   useEffect(() => {
     if (activeFile?.hasConflict) {
       setViewMode('merge');
-    } else if (viewMode === 'merge') {
-      setViewMode('editor');
+    } else {
+      setViewMode((current) => (current === 'merge' ? 'editor' : current));
     }
   }, [draftKey, activeFile?.hasConflict]);
 
@@ -184,7 +226,7 @@ export function CodePanel({
     let stopped = false;
 
     const timer = window.setInterval(async () => {
-      if (syncBusyRef.current) return;
+      if (syncBusyRef.current || document.visibilityState === 'hidden') return;
       syncBusyRef.current = true;
       const { entries, conflictPaths, onSaveFile: save } = currentSyncRef.current;
       try {
@@ -249,7 +291,7 @@ export function CodePanel({
     }
   };
 
-  const isDirtyEditor = Boolean(edit);
+  const isDirtyEditor = Boolean(activeFile && draft !== activeFile.content);
   const hasUncommittedChanges = activeFile ? activeFile.content !== activeFile.headContent : false;
   const dirtyFilesCount = state.dirtyPaths.length;
   const selectedCommitPaths = useMemo(() => commitSelection?.scope === commitScope
@@ -347,10 +389,11 @@ export function CodePanel({
   }, [viewMode, headContent, draft]);
 
   const handleSave = async (force = false) => {
-    if (!activeFile || !edit || saving || unsupportedConflict) return;
+    if (!activeFile || !isDirtyEditor || saving || unsupportedConflict) return;
+    flushDraft();
     setSaving(true);
     try {
-      const res = await onSaveFile(activeFile.path, draft, edit.mtimeMs, { force, expectedBranch: state.currentBranch });
+      const res = await onSaveFile(activeFile.path, draft, edit?.mtimeMs ?? activeFile.modifiedAtMs, { force, expectedBranch: state.currentBranch });
       if (res.conflict && res.serverContent !== undefined) {
         setConflict({ key: draftKey, content: res.serverContent });
       } else if (res.savedMtimeMs !== undefined) {
@@ -824,9 +867,11 @@ export function CodePanel({
                     value={draft}
                     readOnly={saving || unsupportedConflict}
                     onChange={(e) => setDraft(e.target.value)}
+                    onBlur={flushDraft}
                     onKeyDown={(e) => {
                       if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 's') {
                         e.preventDefault();
+                        flushDraft();
                         if (isDirtyEditor) handleSave(false);
                       }
                     }}

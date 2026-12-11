@@ -1,4 +1,4 @@
-import { useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { Award, Check, Copy, ExternalLink, FileSpreadsheet, Image as ImageIcon, MessageSquarePlus, Search } from 'lucide-react';
 import type { ClusterState, ExperimentRun } from '../types/cluster';
 import { LossChart } from './LossChart';
@@ -122,11 +122,15 @@ export function ResultsPanel({
 
   const oneLineHelper = 'print(f"train_loss={loss:.6f} val_loss={val:.6f}", flush=True)';
 
+  const copyTimerRef = useRef<number | null>(null);
+  useEffect(() => () => { if (copyTimerRef.current) window.clearTimeout(copyTimerRef.current); }, []);
+
   const copyHelper = async () => {
     try {
       await navigator.clipboard.writeText(oneLineHelper);
       setCopiedHelper(true);
-      setTimeout(() => setCopiedHelper(false), 1800);
+      if (copyTimerRef.current) window.clearTimeout(copyTimerRef.current);
+      copyTimerRef.current = window.setTimeout(() => setCopiedHelper(false), 1800);
     } catch {}
   };
 
@@ -168,8 +172,14 @@ export function ResultsPanel({
   const renderPlotPreview = (points: number[], caption: string) => {
     const w = 420;
     const h = 110;
-    const min = Math.min(...points);
-    const max = Math.max(...points, min + 0.1);
+    let min = Infinity;
+    let max = -Infinity;
+    for (const v of points) {
+      if (v < min) min = v;
+      if (v > max) max = v;
+    }
+    if (!Number.isFinite(min)) min = 0;
+    if (!Number.isFinite(max) || max < min + 0.1) max = min + 0.1;
     const coords = points
       .map((v, i) => {
         const x = 16 + (i / Math.max(1, points.length - 1)) * (w - 32);
@@ -507,7 +517,7 @@ export function ResultsPanel({
               <div className="flex items-center gap-2">
                 <button
                   type="button"
-                  onClick={() => onCopyShareLink(`?panel=results&run=${activeRun.id}`)}
+                  onClick={() => onCopyShareLink(`?panel=results&run=${encodeURIComponent(activeRun.id)}`)}
                   className="glass-btn px-3 py-1.5 text-xs cursor-pointer"
                 >
                   <Copy className="w-3.5 h-3.5" />

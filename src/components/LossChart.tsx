@@ -18,16 +18,25 @@ export function LossChart({ runs, metricKey }: LossChartProps) {
   const plotH = height - pad.top - pad.bottom;
 
   const { minX, maxX, minY, maxY, yTicks, xTicks } = useMemo(() => {
-    const allPts = runs.flatMap((r) => r.series);
-    if (allPts.length === 0) {
+    let minStep = Infinity;
+    let maxStep = -Infinity;
+    let rawMinY = Infinity;
+    let rawMaxY = -Infinity;
+    let count = 0;
+    for (const r of runs) {
+      for (const p of r.series) {
+        count++;
+        if (p.step < minStep) minStep = p.step;
+        if (p.step > maxStep) maxStep = p.step;
+        const y = p[metricKey];
+        if (y < rawMinY) rawMinY = y;
+        if (y > rawMaxY) rawMaxY = y;
+      }
+    }
+    if (count === 0) {
       return { minX: 0, maxX: 1000, minY: 0, maxY: 3, yTicks: [0, 1, 2, 3], xTicks: [0, 500, 1000] };
     }
-    const xs = allPts.map((p) => p.step);
-    const ys = allPts.map((p) => p[metricKey]);
-    const minStep = Math.min(...xs);
-    const maxStep = Math.max(...xs, minStep + 100);
-    const rawMinY = Math.min(...ys);
-    const rawMaxY = Math.max(...ys);
+    if (maxStep < minStep + 100) maxStep = minStep + 100;
     const span = Math.max(0.1, rawMaxY - rawMinY);
     const lo = Math.max(0, rawMinY - span * 0.12);
     const hi = rawMaxY + span * 0.12;

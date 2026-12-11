@@ -15,6 +15,16 @@ interface SidebarProps {
   onCloseMobile: () => void;
 }
 
+export function isSafeHttpUrl(raw: string | undefined): boolean {
+  if (!raw) return false;
+  try {
+    const parsed = new URL(raw);
+    return parsed.protocol === 'http:' || parsed.protocol === 'https:';
+  } catch {
+    return false;
+  }
+}
+
 export function Sidebar({
   state,
   theme,
@@ -139,7 +149,7 @@ export function Sidebar({
               <ExternalLink className="w-3.5 h-3.5" />
               <span>{connection.mlflowTunnelOpen ? 'Disconnect MLflow' : 'Connect to MLflow'}</span>
             </button>
-            {connection.mlflowTunnelOpen && (
+            {connection.mlflowTunnelOpen && isSafeHttpUrl(connection.mlflowLocalUrl) && (
               <a
                 href={connection.mlflowLocalUrl}
                 target="_blank"

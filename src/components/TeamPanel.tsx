@@ -113,9 +113,8 @@ export function TeamPanel({ state, onNavigateTarget }: TeamPanelProps) {
       </div>
 
       {/* Activity Feed */}
-      <div className="grid grid-cols-1 lg:grid-cols-12 gap-4 items-stretch">
-        <div className="lg:col-span-12 glass-surface rounded-xl p-4 space-y-3">
-          <h3 className="font-display text-sm font-semibold text-slate-950 dark:text-white">
+      <div className="glass-surface rounded-xl p-4 space-y-3">
+        <h3 className="text-sm font-semibold text-slate-950 dark:text-white">
             Team Activity Feed (.hub/activity.jsonl)
           </h3>
           <div className="divide-y divide-slate-900/[0.06] dark:divide-white/[0.06]">
@@ -143,8 +142,6 @@ export function TeamPanel({ state, onNavigateTarget }: TeamPanelProps) {
               </p>
             )}
           </div>
-        </div>
-
       </div>
     </div>
   );
