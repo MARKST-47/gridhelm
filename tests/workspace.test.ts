@@ -132,7 +132,7 @@ test('the Python agent isolates each Slurm attempt and retains terminal accounti
     '    status = json.loads((WORKSPACE_ROOT / ".hub/job-status" / f"{old_key}.json").read_text())',
     '    assert status["state"] == "COMPLETED"',
     '    mismatched = (0, SLURM_SEPARATOR.join(["123", getpass.getuser(), "RUNNING", "0:01", "1:00", "1", "node", "debug", "now", str(run_dir), "external|research"]), "")',
-    '    with patch("__main__.run_cmd", return_value=mismatched), patch("__main__.read_hub_state", return_value={"team": []}):',
+    '    with patch("__main__.run_cmd", return_value=mismatched):',
     '        live = query_squeue()["jobs"][0]',
     '        assert live["name"] == "external|research" and live["state"] == "RUNNING"',
     '        assert live["recordKey"] != accepted["recordKey"]',
@@ -183,7 +183,7 @@ test('Slurm JSON preserves job identity and malformed legacy output leaves the q
     'workdir = str(WORKSPACE_ROOT / ".hub/runs/snap-1234567890abcdef-attempt")',
     'live = {"job_id": 123, "name": "train|research", "user_name": user, "job_state": ["RUNNING"], "current_working_directory": workdir}',
     'record = {"job_id": 123, "state": {"current": ["COMPLETED"]}, "working_directory": workdir, "time": {"elapsed": 62}}',
-    'with patch("__main__.read_hub_state", return_value={"team": []}), patch("__main__.run_cmd") as cli:',
+    'with patch("__main__.run_cmd") as cli:',
     '    cli.return_value = (0, json.dumps({"jobs": [live], "errors": []}), "")',
     '    job = query_squeue()["jobs"][0]',
     '    assert job["name"] == "train|research" and job["state"] == "RUNNING"',
@@ -423,6 +423,49 @@ test('the Python agent preserves unrelated staging and rejects saves to deleted 
     '    assert run_cmd(["git", "config", "user.name", "GridHelm"])[0] == 0',
     '    assert handle_request({"method": "git_commit_branch", "params": params})["ok"]',
     '    assert run_cmd(["git", "ls-tree", "--name-only", "HEAD"])[1] == "chosen.py"',
+  ].join('\n');
+  const python = process.platform === 'win32' ? 'python' : 'python3';
+  const result = spawnSync(python, ['-'], { input: testCode, encoding: 'utf8' });
+  assert.ifError(result.error);
+  assert.equal(result.status, 0, result.stderr);
+});
+
+test('workspace path validation and Python agent block secret files, git option injection, and unredacted logs', () => {
+  for (const secretPath of ['.env', '.env.local', '.ssh/id_rsa', '.aws/credentials', 'certs/tls.pem', 'private.key']) {
+    assert.throws(() => resolveWorkspacePath(process.cwd(), secretPath), /private/i);
+  }
+  const testCode = [
+    CLUSTER_AGENT_PY.replace(/if __name__ == "__main__":\s*main\(\)/, ''),
+    'import tempfile',
+    'from unittest.mock import patch',
+    'with tempfile.TemporaryDirectory() as root:',
+    '    WORKSPACE_ROOT = Path(root).resolve()',
+    '    (WORKSPACE_ROOT / ".env").write_text("SECRET=1")',
+    '    (WORKSPACE_ROOT / ".env.example").write_text("KEY=placeholder")',
+    '    (WORKSPACE_ROOT / "tls.pem").write_text("cert")',
+    '    (WORKSPACE_ROOT / "train.py").write_text("print(1)")',
+    '    listed = {e["name"] for e in list_folder(".")}',
+    '    assert "train.py" in listed and ".env.example" in listed',
+    '    assert ".env" not in listed and "tls.pem" not in listed',
+    '    for blocked in [".env", ".env.prod", ".ssh/id_rsa", "tls.pem", "a.key"]:',
+    '        try:',
+    '            read_file(blocked)',
+    '            raise AssertionError(f"Expected {blocked} to be rejected")',
+    '        except ValueError:',
+    '            pass',
+    '    assert read_file(".env.example")["content"] == "KEY=placeholder"',
+    '    for bad_branch in ["--force", "-B", "../evil", "bad..name"]:',
+    '        res = handle_request({"method": "git_checkout", "params": {"branch": bad_branch}})',
+    '        assert res["ok"] is False',
+    '    log_file = WORKSPACE_ROOT / ".hub" / "logs" / "slurm-99.out"',
+    '    log_file.parent.mkdir(parents=True, exist_ok=True)',
+    '    log_file.write_text("API_KEY=supersecret123\\nhttps://alice:hunter2@db.example/app\\nsk-proj-abcdefghijklmnopqrstuvwxyz12345\\n")',
+    '    log_res = read_job_log(".hub/logs/slurm-99.out", None, final=True)',
+    '    joined = "\\n".join(log_res["lines"])',
+    '    assert "supersecret123" not in joined and "hunter2" not in joined and "sk-proj-" not in joined',
+    '    with patch("__main__.run_cmd", return_value=(0, "0, NVIDIA A100, [N/A], 1024, 81920, 42, [Not Supported], [N/A]", "")):',
+    '        gpus = query_nvidia_smi()["gpus"]',
+    '        assert len(gpus) == 1 and gpus[0]["utilizationPct"] == 0.0 and gpus[0]["powerW"] == 0 and gpus[0]["maxPowerW"] == 300',
   ].join('\n');
   const python = process.platform === 'win32' ? 'python' : 'python3';
   const result = spawnSync(python, ['-'], { input: testCode, encoding: 'utf8' });

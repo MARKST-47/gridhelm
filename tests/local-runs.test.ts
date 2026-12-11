@@ -15,7 +15,7 @@ import type { ClusterState, ExperimentRun, GitPushTarget, SlurmJob } from '../sr
 const origin = 'http://127.0.0.1:3000';
 let launchKey = '';
 
-async function startServer(t: TestContext, options: { restrictPath?: boolean; controlledClock?: boolean; pathPrefix?: string; preload?: string } = {}) {
+async function startServer(t: TestContext, options: { restrictPath?: boolean; controlledClock?: boolean; pathPrefix?: string; preload?: string; extraEnv?: Record<string, string> } = {}) {
   const parent = await fs.mkdtemp(path.join(os.tmpdir(), 'gridhelm-local-run-test-'));
   const workspace = path.join(parent, 'workspace');
   const agentPath = path.join(parent, 'cluster_agent.py');
@@ -23,7 +23,7 @@ async function startServer(t: TestContext, options: { restrictPath?: boolean; co
   await fs.mkdir(workspace);
   await fs.mkdir(emptyPath);
   await fs.writeFile(agentPath, CLUSTER_AGENT_PY);
-  const env: NodeJS.ProcessEnv = { ...process.env, NODE_ENV: 'production', GRIDHELM_SSH_REUSE_MASTER: '0' };
+  const env: NodeJS.ProcessEnv = { ...process.env, ...options.extraEnv, NODE_ENV: 'production', GRIDHELM_SSH_REUSE_MASTER: '0' };
   if (options.restrictPath) {
     for (const key of Object.keys(env)) {
       if (key.toLowerCase() === 'path') delete env[key];
@@ -882,4 +882,43 @@ test('saving a stale edit rejects deleted files and bounds large conflict respon
   }
   assert.equal((await save({ force: true })).status, 200);
   assert.equal(await fs.readFile(filename, 'utf8'), 'print("after")\n');
+});
+
+test('file notes reject prototype keys and local Python jobs do not inherit host secrets', async (t) => {
+  const { workspace } = await startServer(t, { extraEnv: { SUPER_SECRET_HOST_KEY: 'top-secret-value-123' } });
+  await fs.writeFile(path.join(workspace, 'check_env.py'), [
+    'import os',
+    'print("LEAKED=" + os.environ.get("SUPER_SECRET_HOST_KEY", "NONE"), flush=True)',
+    'print("TOKEN_TEST=sk-proj-abcdefghijklmnopqrstuvwxyz12345", flush=True)',
+  ].join('\n') + '\n');
+  const token = await login(workspace);
+
+  for (const badPath of ['../outside.txt', '.env', '.ssh/id_rsa', '__proto__', 'constructor', 'toString']) {
+    const res = await fetch(origin + '/api/cluster/files/note', {
+      method: 'POST',
+      headers: { Authorization: 'Bearer ' + token, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ path: badPath, text: 'note' }),
+    });
+    if (badPath === '../outside.txt' || badPath === '.env' || badPath === '.ssh/id_rsa') {
+      assert.equal(res.status, 400, `Expected 400 for ${badPath}`);
+    } else {
+      assert.equal(res.status, 200, `Safe handling for ${badPath}`);
+    }
+  }
+
+  const submitted = await request<{ job: { id: string } }>('/api/cluster/jobs/submit', token, {
+    name: 'env-check', script: 'check_env.py', partition: 'local', gpus: 1, memoryGb: 16, timeLimit: '00:10:00',
+  });
+  let job;
+  for (let i = 0; i < 40; i++) {
+    const state = await request<ClusterState>('/api/cluster/state', token);
+    job = state.jobs.find((entry) => entry.id === submitted.job.id);
+    if (job && job.state !== 'RUNNING') break;
+    await delay(100);
+  }
+  assert.equal(job?.state, 'COMPLETED');
+  const logs = (job?.logs || []).join('\n');
+  assert.match(logs, /LEAKED=NONE/);
+  assert.doesNotMatch(logs, /top-secret-value-123/);
+  assert.doesNotMatch(logs, /sk-proj-abcdefghijklmnopqrstuvwxyz12345/);
 });

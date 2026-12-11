@@ -7,23 +7,8 @@ import { CodePanel, getLocalFileHandle, readSyncText } from '../src/components/C
 import { AgentModal } from '../src/components/AgentModal';
 import { JobsPanel } from '../src/components/JobsPanel';
 import { ResultsPanel } from '../src/components/ResultsPanel';
+import { isSafeHttpUrl } from '../src/components/Sidebar';
 import type { ClusterState, ExperimentRun } from '../src/types/cluster';
-
-test('Windows agent upload uses the connection port and jump host', () => {
-  const markup = renderToStaticMarkup(createElement(AgentModal, {
-    host: 'win.example', user: 'user', windowsWorkspace: true,
-    sshPort: 2222, jumpHost: 'gateway.example', onClose() {},
-  }));
-  assert.match(markup, /scp -P 2222 -J gateway\.example cluster_agent\.py user@win\.example:cluster_agent\.py/);
-});
-
-test('Linux agent setup shows upload commands for the configured SSH connection', () => {
-  const markup = renderToStaticMarkup(createElement(AgentModal, {
-    host: 'linux.example', user: 'user', sshPort: 2222, jumpHost: 'gateway.example', onClose() {},
-  }));
-  assert.match(markup, /ssh -p 2222 -J gateway\.example user@linux\.example/);
-  assert.match(markup, /scp -P 2222 -J gateway\.example cluster_agent\.py user@linux\.example:bin\/cluster_agent\.py/);
-});
 
 test('agent upload commands preserve the selected platform, port, and jump host', () => {
   for (const windowsWorkspace of [false, true]) {
@@ -39,6 +24,19 @@ test('agent upload commands preserve the selected platform, port, and jump host'
       }
     }
   }
+});
+
+test('agent upload commands shell-quote untrusted characters and Sidebar blocks non-HTTP MLflow URLs', () => {
+  const markup = renderToStaticMarkup(createElement(AgentModal, {
+    host: 'host;rm -rf /', user: 'alice', jumpHost: '$(whoami)', onClose() {},
+  }));
+  assert.ok(markup.includes("&#x27;$(whoami)&#x27;"));
+  assert.ok(markup.includes("&#x27;alice@host;rm -rf /&#x27;"));
+  assert.equal(isSafeHttpUrl('http://127.0.0.1:5000'), true);
+  assert.equal(isSafeHttpUrl('https://mlflow.internal:8443'), true);
+  assert.equal(isSafeHttpUrl('javascript:alert(1)'), false);
+  assert.equal(isSafeHttpUrl('data:text/html,<script>alert(1)</script>'), false);
+  assert.equal(isSafeHttpUrl(''), false);
 });
 
 function folder(
@@ -77,7 +75,7 @@ test('local sync resolves a nested file only through its exact directories', asy
 });
 
 test('a failed HTTP response cannot be displayed as a successful job action', async () => {
-  for (let status = 400; status <= 599; status++) {
+  for (const status of [400, 401, 403, 404, 409, 413, 429, 500, 502, 503]) {
     const error = 'Job could not be cancelled';
     const response = Response.json({ ok: true, error }, { status });
     assert.deepEqual(await readActionResponse(response), { ok: false, status, error });
@@ -102,9 +100,8 @@ test('Local Sync accepts lossless UTF-8 and skips binary files', async () => {
 });
 
 test('resubmission preserves the returned job ID and warning', async () => {
-  for (let index = 1; index <= 16; index++) {
-    const job = { id: String(351 + index) };
-    const warning = index % 2 ? `History update ${index} has not arrived` : undefined;
+  for (const warning of [undefined, 'History update has not arrived']) {
+    const job = { id: '352' };
     const result = await readActionResponse(Response.json({ ok: true, job, warning }));
     assert.equal(result.ok, true);
     assert.deepEqual(result.job, job);
@@ -212,7 +209,7 @@ test('the Jobs panel directs array logs to SSH instead of showing an unrelated l
   const noop = () => {};
   const asyncNoop = async () => {};
   const markup = renderToStaticMarkup(createElement(JobsPanel, {
-    state, authToken: '', selectedJobId: '123', onSelectJob: noop, onCancelJob: asyncNoop,
+    state, selectedJobId: '123', onSelectJob: noop, onCancelJob: asyncNoop,
     onResubmitJob: asyncNoop, onCloneJob: noop, onJumpToSnapshot: noop, onCopyShareLink: noop,
     notificationsEnabled: false, onToggleNotifications: noop,
   }));

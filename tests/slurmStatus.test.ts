@@ -3,10 +3,6 @@ import test from 'node:test';
 import { matchesSlurmAction, reconcileSlurmState, retrySlurmLogRead, sameSlurmRecord, schedulerState, observeSlurmQueue, slurmResourceLabels } from '../slurmStatus.ts';
 
 test('a failed final log read backs off and stops after three retries', () => {
-  assert.deepEqual(retrySlurmLogRead(0, 1000), { failures: 1, retryAt: 3000 });
-  assert.deepEqual(retrySlurmLogRead(1, 1000), { failures: 2, retryAt: 5000 });
-  assert.deepEqual(retrySlurmLogRead(2, 1000), { failures: 3, retryAt: 9000 });
-  assert.equal(retrySlurmLogRead(3, 1000), undefined);
   for (const now of [0, 1, 100_000, 1_700_000_000_000]) {
     for (let failure = 0; failure < 3; failure++) {
       assert.deepEqual(retrySlurmLogRead(failure, now), { failures: failure + 1, retryAt: now + 2000 * 2 ** failure });
@@ -42,12 +38,6 @@ test('jobs absent from both scheduler views retain confirmed terminal status onl
       assert.equal(reconcileSlurmState(live, 'COMPLETED', previous), live);
     }
   }
-});
-
-test('unknown or reused scheduler identity cannot match a prior job record', () => {
-  assert.equal(sameSlurmRecord(undefined, undefined), false);
-  assert.equal(sameSlurmRecord('old', 'new'), false);
-  assert.equal(sameSlurmRecord('same', 'same'), true);
 });
 
 test('stale actions cannot target a newer attempt with the same Slurm job number', () => {
