@@ -71,13 +71,22 @@ def run_cmd(args, cwd=None, timeout=15, trim=True):
     return proc.returncode, proc.stdout.decode("utf-8", errors="surrogateescape"), proc.stderr.decode("utf-8", errors="replace").strip()
 
 
+def is_protected_secret_name(name: str) -> bool:
+    low = name.lower()
+    return (
+        low in {".ssh", ".aws"}
+        or ((low == ".env" or low.startswith(".env.")) and low != ".env.example")
+        or low.endswith((".pem", ".key", ".p12", ".pfx"))
+    )
+
+
 def resolve_safe_path(rel_path: str, internal=False) -> Path:
     relative = Path(rel_path)
     if relative.anchor or ".." in relative.parts:
         raise ValueError("Invalid workspace path")
     target = WORKSPACE_ROOT
     for part in relative.parts:
-        if not internal and part.lower() in {".git", ".hub"}:
+        if not internal and (part.lower() in {".git", ".hub"} or is_protected_secret_name(part)):
             raise ValueError("Workspace metadata is private")
         if os.name == "nt" and invalid_windows_name(part):
             raise ValueError("Invalid Windows workspace path")
@@ -93,7 +102,7 @@ def resolve_safe_path(rel_path: str, internal=False) -> Path:
         if os.name == "nt":
             target = target.resolve()
             target.relative_to(WORKSPACE_ROOT)
-            if not internal and target.name.lower() in {".git", ".hub"}:
+            if not internal and (target.name.lower() in {".git", ".hub"} or is_protected_secret_name(target.name)):
                 raise ValueError("Workspace metadata is private")
     return target
 
@@ -114,7 +123,7 @@ def list_folder(rel_path="."):
     entries = []
     skip = {".git", "__pycache__", "checkpoints", ".venv", ".hub", "node_modules"}
     for entry in sorted(os.scandir(target), key=lambda e: (not e.is_dir(), e.name)):
-        if entry.name.lower() in skip or entry.name.startswith(".gridhelm-save-") or entry.is_symlink():
+        if entry.name.lower() in skip or is_protected_secret_name(entry.name) or entry.name.startswith(".gridhelm-save-") or entry.is_symlink():
             continue
         info = entry.stat(follow_symlinks=False)
         if os.name == "nt" and info.st_file_attributes & stat.FILE_ATTRIBUTE_REPARSE_POINT:
@@ -131,13 +140,19 @@ def list_folder(rel_path="."):
 
 def read_file(rel_path: str):
     target = resolve_safe_path(rel_path)
-    stat = target.stat()
-    if not target.is_file() or stat.st_size > INLINE_FILE_MAX_BYTES:
-        raise ValueError("Only regular files up to 2 MB can be opened in the editor")
-    content = target.read_text(encoding="utf-8", errors="replace")
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+    fd = os.open(target, flags)
+    with os.fdopen(fd, "rb") as fh:
+        info = os.fstat(fh.fileno())
+        if not stat.S_ISREG(info.st_mode) or info.st_size > INLINE_FILE_MAX_BYTES:
+            raise ValueError("Only regular files up to 2 MB can be opened in the editor")
+        raw = fh.read(INLINE_FILE_MAX_BYTES + 1)
+        if len(raw) > INLINE_FILE_MAX_BYTES:
+            raise ValueError("Only regular files up to 2 MB can be opened in the editor")
+    content = raw.decode("utf-8", errors="replace")
     rc, head_content, _ = run_cmd(["git", "show", f"HEAD:{rel_path}"], trim=False)
     rc_ours, ours, _ = run_cmd(["git", "show", f":2:{rel_path}"], trim=False)
-    rc_theirs, theirs, _ = run_cmd(["git", "show", f":3:{rel_path}"], trim=False)
+    rc_theirs, theirs, _ = run_cmd(["git", "show", f":3:{rel_path}"], trim=False) if rc_ours == 0 else (1, "", "")
     has_conflict = rc_ours == 0 and rc_theirs == 0
     rc_dir, git_dir, _ = run_cmd(["git", "rev-parse", "--absolute-git-dir"]) if has_conflict else (1, "", "")
     return {
@@ -149,13 +164,15 @@ def read_file(rel_path: str):
             (Path(git_dir) / "rebase-merge").is_dir() or (Path(git_dir) / "rebase-apply" / "rebasing").is_file()
         ) if rc_dir == 0 else None,
         "incomingContent": theirs if has_conflict else None,
-        "mtimeMs": int(stat.st_mtime * 1000),
-        "sizeBytes": stat.st_size,
+        "mtimeMs": int(info.st_mtime * 1000),
+        "sizeBytes": info.st_size,
     }
 
 
 def write_file(rel_path: str, content: str, expected_mtime_ms=None, create_only=False, sync=False, expected_branch=None):
     target = resolve_safe_path(rel_path)
+    if len(content.encode("utf-8")) > INLINE_FILE_MAX_BYTES:
+        raise ValueError("Only files up to 2 MB can be saved in the editor")
     if create_only:
         target.parent.mkdir(parents=True, exist_ok=True)
         with target.open("x", encoding="utf-8", newline="") as output:
@@ -200,8 +217,9 @@ def write_file(rel_path: str, content: str, expected_mtime_ms=None, create_only=
         raise PermissionError("The workspace file is not writable")
     if not sync and ("\\n" in content or "\\r" in content) and original is not None:
         # The editor normalizes newlines. Keep the convention used on disk.
-        with target.open("rb") as existing:
-            ending = re.search(br"\\r\\n|\\n|\\r", existing.read(INLINE_FILE_MAX_BYTES))
+        flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+        with os.fdopen(os.open(target, flags), "rb") as existing:
+            ending = re.search(br"\\r\\n|\\n|\\r", existing.read(4096))
         if ending:
             content = re.sub(r"\\r\\n|\\n|\\r", ending.group().decode("ascii"), content)
     def check_write():
@@ -242,7 +260,8 @@ def write_file(rel_path: str, content: str, expected_mtime_ms=None, create_only=
         rejected = check_write()
         if rejected:
             return rejected
-        with target.open("r+b") as output:
+        flags = os.O_RDWR | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+        with os.fdopen(os.open(target, flags), "r+b") as output:
             if revision(os.fstat(output.fileno()), descriptor=True) != revision(original, descriptor=True):
                 return conflict(file_stat())
             output.write(data)
@@ -485,14 +504,21 @@ def snapshot_plan(source, git_source=False):
 
     files = []
     total_bytes = 0
+    verified_dirs = set()
     for relative in paths:
         if relative.is_absolute() or ".." in relative.parts or any(excluded_snapshot_name(part) for part in relative.parts) or relative.name.startswith(".gridhelm-save-"):
             continue
         path = source
-        for part in relative.parts:
+        parts = relative.parts
+        for idx, part in enumerate(parts):
             path = path / part
+            is_dir_part = idx < len(parts) - 1
+            if is_dir_part and path in verified_dirs:
+                continue
             if path.is_symlink():
                 break
+            if is_dir_part:
+                verified_dirs.add(path)
         else:
             try:
                 info = path.lstat()
@@ -1189,28 +1215,62 @@ def query_nvidia_smi():
     rc, out, _ = run_cmd(["nvidia-smi", f"--query-gpu={fields}", "--format=csv,noheader,nounits"])
     if rc != 0:
         return {"gpus": []}
+    def safe_num(value, default=0.0):
+        try:
+            return float(value)
+        except (ValueError, TypeError):
+            return default
     gpus = []
     for line in out.splitlines():
         cols = [c.strip() for c in line.split(",")]
         if len(cols) >= 8:
+            try:
+                gpu_idx = int(cols[0])
+            except ValueError:
+                continue
             gpus.append({
-                "index": int(cols[0]),
-                "model": cols[1],
-                "utilizationPct": float(cols[2]),
-                "memoryUsedGb": round(float(cols[3]) / 1024.0, 1),
-                "memoryTotalGb": round(float(cols[4]) / 1024.0, 1),
-                "tempC": int(float(cols[5])),
-                "powerW": int(float(cols[6])),
-                "maxPowerW": int(float(cols[7])),
+                "index": gpu_idx,
+                "model": cols[1] or "NVIDIA GPU",
+                "utilizationPct": safe_num(cols[2]),
+                "memoryUsedGb": round(safe_num(cols[3]) / 1024.0, 1),
+                "memoryTotalGb": round(safe_num(cols[4]) / 1024.0, 1),
+                "tempC": int(safe_num(cols[5])),
+                "powerW": int(safe_num(cols[6])),
+                "maxPowerW": int(safe_num(cols[7], 300.0)),
             })
     return {"gpus": gpus}
 
 
+_SECRET_KV_RE = re.compile(
+    r'(?<![\\w-])(["\\x27]?(?:[\\w-]{0,80}(?:TOKEN|PASSWORD|PASSWD|SECRET|API[_-]?KEY|ACCESS[_-]?KEY|PRIVATE[_-]?KEY|CREDENTIAL|DATABASE[_-]?URL|CONNECTION[_-]?STRING|COOKIE)[\\w-]{0,80}|AUTHORIZATION)["\\x27]?[ \\t]*[:=][ \\t]*)(?:"(?:\\\\[^\\r\\n]|[^"\\\\\\r\\n])*"?|\\x27(?:\\\\[^\\r\\n]|[^\\x27\\\\\\r\\n])*\\x27?|(?:Bearer|Basic)[ \\t]+\\S+|[^\\s,;]+)',
+    re.IGNORECASE,
+)
+_SECRET_TOKEN_RE = re.compile(
+    r"\\b(?:hf_[a-z0-9]{16,}|(?:AKIA|ASIA)[A-Z0-9]{16}|gh[pousr]_[a-z0-9]{16,}|sk-(?:proj-|ant-)?[a-zA-Z0-9_-]{20,}|(?:sk|rk)_live_[a-zA-Z0-9]{16,}|AIza[0-9A-Za-z_-]{35}|xox[baprs]-[0-9A-Za-z-]{10,}|eyJ[A-Za-z0-9_-]{10,}\\.eyJ[A-Za-z0-9_-]{10,}\\.[A-Za-z0-9_-]{10,})\\b"
+)
+_SECRET_URL_RE = re.compile(
+    r"\\b((?:https?|postgres(?:ql)?|mysql|mongodb(?:\\+srv)?|redis|amqp)://[^:@\\s/]+):[^@\\s/]+@",
+    re.IGNORECASE,
+)
+
+
+def redact_log_line(line: str) -> str:
+    line = _SECRET_KV_RE.sub(r"\\1[redacted]", line)
+    line = _SECRET_URL_RE.sub(r"\\1:[redacted]@", line)
+    line = _SECRET_TOKEN_RE.sub("[redacted]", line)
+    return line
+
+
 def tail_log(log_path: str, lines: int = 80):
     target = resolve_safe_path(log_path, internal=True)
-    if not target.is_file():
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+    try:
+        fd = os.open(target, flags)
+    except OSError:
         return {"lines": []}
-    with target.open("rb") as log:
+    with os.fdopen(fd, "rb") as log:
+        if not stat.S_ISREG(os.fstat(log.fileno()).st_mode):
+            return {"lines": []}
         end = log.seek(0, os.SEEK_END)
         log.seek(max(0, end - 65536))
         content = log.read(65536).decode("utf-8", errors="replace").splitlines()
@@ -1219,39 +1279,44 @@ def tail_log(log_path: str, lines: int = 80):
 
 def read_job_log(log_path, cursor, final=False):
     target = resolve_safe_path(log_path, internal=True)
-    if not target.is_file():
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+    try:
+        fd = os.open(target, flags)
+    except OSError:
         return {"lines": [], "appendedLines": [], "cursor": None, "hasMore": False}
     limit = 65536
     newline = bytes([10])
-    with target.open("rb") as log:
+    with os.fdopen(fd, "rb") as log:
         info = os.fstat(log.fileno())
+        if not stat.S_ISREG(info.st_mode):
+            return {"lines": [], "appendedLines": [], "cursor": None, "hasMore": False}
         identity = f"{info.st_dev}:{info.st_ino}"
         end = info.st_size
         tail_start = max(0, end - limit)
         log.seek(tail_start)
-        data = log.read(limit)
+        tail_raw = log.read(limit)
+        tail_starts_midline = False
         if tail_start:
             log.seek(tail_start - 1)
-            if log.read(1) != newline:
-                _, boundary, remainder = data.partition(newline)
-                data = remainder if boundary else data.rpartition(bytes([13]))[2] if bytes([13]) in data else b""
+            tail_starts_midline = log.read(1) != newline
+        data = tail_raw
+        if tail_starts_midline:
+            _, boundary, remainder = data.partition(newline)
+            data = remainder if boundary else data.rpartition(bytes([13]))[2] if bytes([13]) in data else b""
         lines = data.decode("utf-8", errors="replace").split(chr(10))
         if lines and not lines[-1]:
             lines.pop()
-        lines = lines[-200:]
+        lines = [redact_log_line(l) for l in lines[-200:]]
 
         offset = cursor.get("offset") if isinstance(cursor, dict) and cursor.get("file") == identity else None
         if isinstance(offset, int) and 0 <= offset <= end:
             discard = cursor.get("discard") is True
+            log.seek(offset)
+            chunk = log.read(min(limit, end - offset))
         else:
             offset = tail_start
-            if offset:
-                log.seek(offset - 1)
-                discard = log.read(1) != newline
-            else:
-                discard = False
-        log.seek(offset)
-        chunk = log.read(min(limit, end - offset))
+            discard = tail_starts_midline
+            chunk = tail_raw
 
     consumed = 0
     appended = []
@@ -1263,10 +1328,10 @@ def read_job_log(log_path, cursor, final=False):
     boundary = chunk.rfind(newline)
     if final and chunk and offset + consumed + len(chunk) == end:
         consumed += len(chunk)
-        appended = chunk.rstrip(newline).decode("utf-8", errors="replace").split(chr(10))
+        appended = [redact_log_line(l) for l in chunk.rstrip(newline).decode("utf-8", errors="replace").split(chr(10))]
     elif boundary >= 0:
         consumed += boundary + 1
-        appended = chunk[:boundary].decode("utf-8", errors="replace").split(chr(10))
+        appended = [redact_log_line(l) for l in chunk[:boundary].decode("utf-8", errors="replace").split(chr(10))]
     elif len(chunk) == limit:
         consumed += len(chunk)
         discard = True
@@ -1280,17 +1345,25 @@ def read_job_log(log_path, cursor, final=False):
 
 def update_presence(user: str, panel: str, target: str):
     preflight_hub()
-    safe_user = "".join(c for c in user if c.isalnum() or c in "_.-")
+    safe_user = "".join(c for c in str(user) if c.isalnum() or c in "_.-")[:64]
     presence_file = resolve_safe_path(f".hub/presence_{safe_user}.json", internal=True)
-    presence_file.write_text(json.dumps({
+    payload = json.dumps({
         "id": safe_user.lower(),
-        "name": user,
+        "name": str(user)[:64],
         "role": "Cluster Researcher",
         "worktree": str(WORKSPACE_ROOT),
         "updatedAtMs": int(time.time() * 1000),
-        "currentPanel": panel,
-        "viewingTarget": target,
-    }))
+        "currentPanel": str(panel)[:32],
+        "viewingTarget": str(target)[:256],
+    })
+    fd, tmp_path = tempfile.mkstemp(prefix=".presence-", dir=presence_file.parent)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(payload)
+        os.replace(tmp_path, presence_file)
+    except Exception:
+        Path(tmp_path).unlink(missing_ok=True)
+        raise
     return {"ok": True}
 
 
@@ -1374,12 +1447,15 @@ def handle_request(req):
     if method == "resolve_conflict":
         return resolve_conflict(params["path"], params["resolution"])
     if method == "git_checkout":
+        branch = str(params.get("branch") or "")
+        if not re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9._/-]*", branch) or ".." in branch or branch.endswith("/") or branch.endswith(".lock"):
+            return {"ok": False, "error": "Invalid branch name"}
         args = ["git", "checkout"]
         if params.get("create"):
             args.append("-b")
-        args.append(params["branch"])
-        rc, out, err = run_cmd(args)
-        return {"ok": rc == 0, "output": out or err}
+        args.append(branch)
+        rc, _, _ = run_cmd(args)
+        return {"ok": rc == 0}
     if method == "git_pull":
         try:
             rc, _, _ = run_cmd(["git", "pull", "--rebase"], timeout=20)
@@ -1418,6 +1494,9 @@ def handle_request(req):
         job_id = params["jobId"]
         record = private_job_record(job_id, params.get("recordKey"))
         log_path = record.get("logPath") or f".hub/logs/slurm-{job_id}.out"
+        parts = Path(log_path).parts
+        if not parts or parts[0].lower() != ".hub":
+            raise ValueError("Invalid job log path")
         return read_job_log(log_path, params.get("cursor"), final=params.get("final") is True)
     if method == "nvidia_smi":
         return query_nvidia_smi()
@@ -1440,7 +1519,8 @@ def main():
             result = handle_request(req)
             sys.stdout.write(json.dumps({"id": req_id, "result": result}) + "\\n")
         except Exception as exc:
-            sys.stdout.write(json.dumps({"id": req_id, "error": str(exc)}) + "\\n")
+            message = str(exc).replace(str(WORKSPACE_ROOT), "<workspace>")
+            sys.stdout.write(json.dumps({"id": req_id, "error": message}) + "\\n")
         sys.stdout.flush()
 
 
